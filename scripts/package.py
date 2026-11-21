@@ -87,7 +87,11 @@ def main() -> None:
     if system != "Darwin" and (args.sign_identity or args.notary_profile):
         parser.error("Signing and notarization options require macOS")
     name = f"{package_name}.exe" if system == "Windows" else package_name
-    binary = root / "target" / args.profile / name
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=root,
+    )
+    target_dir = Path(json.loads(metadata)["target_directory"])
+    binary = target_dir / args.profile / name
     if not binary.is_file():
         parser.error(f"Build first: missing {binary}")
     dist = root / "dist"

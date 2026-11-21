@@ -125,8 +125,9 @@ The live SSH tests are ignored in ordinary test runs. Run both repository and UI
 PATCHLOOK_TEST_SSH_CONFIG="$PWD/dist/ssh-test/config" \
   cargo test --locked --test ssh_repository -- --ignored --test-threads=1
 cargo build --locked --bin patchlook
+patchlook_target_dir=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 PATCHLOOK_TEST_SSH_CONFIG="$PWD/dist/ssh-test/config" \
-PATCHLOOK_TEST_SSH_HELPER="$PWD/target/debug/patchlook" \
+PATCHLOOK_TEST_SSH_HELPER="$patchlook_target_dir/debug/patchlook" \
   cargo test --locked --bin patchlook ssh_ -- --ignored --test-threads=1
 ```
 
@@ -136,7 +137,9 @@ One test terminates only the fixture user's SSH worker to check disconnect/recon
 
 ### Build cache
 
-Keep builds in the repository's default `target/` directory. The `dev` profile uses `debug = "line-tables-only"` and `split-debuginfo = "packed"`; tests inherit these settings. This retains file and line information for backtraces and keeps incremental compilation enabled. Full variable inspection requires a build with more debug information.
+Use one Cargo target directory per checkout. Cargo defaults to the repository's `target/`. To build on an external disk, set `[build] target-dir` in a machine-local `.cargo/config.toml`, exclude that file locally, and mount the disk before building.
+
+The `dev` profile uses `debug = "line-tables-only"` and `split-debuginfo = "packed"`; tests inherit these settings. This retains file and line information for backtraces and keeps incremental compilation enabled. Full variable inspection requires a build with more debug information.
 
 Use the commands above consistently: Clippy and tests share the test dependency features, while application previews use Release. GPUI's `test-support` feature belongs to test builds. Changing dependency sources, features, profiles, compiler versions, or target directories can leave additional artifact variants behind.
 
@@ -147,7 +150,7 @@ cargo clean --profile dev --dry-run
 cargo clean --profile dev
 ```
 
-This removes `target/debug` and preserves Release artifacts. The next development check or test rebuilds its dependencies, so use it for occasional cleanup rather than before every build.
+This removes debug artifacts from the configured target directory and preserves Release artifacts. The next development check or test rebuilds its dependencies, so use it for occasional cleanup rather than before every build.
 
 ## Package a local build
 
@@ -156,7 +159,7 @@ cargo build --locked --release
 python3 scripts/package.py
 ```
 
-The script packages an existing binary and writes its output to `dist/`:
+The script reads the built binary from Cargo's configured target directory and writes its output to `dist/`:
 
 | Platform | Output |
 | --- | --- |
