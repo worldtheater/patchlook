@@ -22,7 +22,7 @@
 - Git 基线：未暂存比较索引与工作区，暂存比较 HEAD 与索引；根提交按新增，合并提交比较第一父提交。历史／搜索固定首次解析的分支 tip；搜索完整消息忽略大小写的子串或 SHA 前缀，每页 100 条加一条前瞻。
 - 测试共享进程级 locale，须串行：`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked -- --test-threads=1`；交互验收使用 Release，打包改动另跑 Python 3.11+ 的 scripts 单元测试。系统应用查询／本机认证 socket 测试需要系统能力，不以沙箱失败判功能失败。
 - 自动化使用临时仓库／配置；用户授权 `../patchlook_test` 交互测试，按其 README 恢复。SSH fixture 由 `scripts/ssh_test.py up/down` 管理，密钥／配置仅在忽略的 `dist/ssh-test/`，端口绑定本机、不挂载宿主仓库；真实 SSH 测试默认忽略。动画／短暂视觉变化由用户验收。
-- 每个检出使用一个 Cargo target 目录，默认 `target/`。本机用 Git 本地排除的 `.cargo/config.toml` 将构建产物和中间缓存放在外置盘，构建前需挂载；打包和 SSH 测试按 `cargo metadata` 定位产物。dev 为 line-tables-only、packed split-debuginfo，test 继承 dev，保留增量，常用检查保持相同特性组合。
+- Cargo 默认使用检出的 `target/`。本机由 DriveKind 登记 Cargo 工作区，构建和测试按挂载状态选择外盘或本地；运行、打包及 SSH 测试在同一操作中加载 Git 本地排除的 `.drivekind.env`，通过 `cargo metadata` 定位产物。DriveKind 为可选的本机设置。dev 为 line-tables-only、packed split-debuginfo，test 继承 dev，保留增量，常用检查保持相同特性组合。
 
 ## Implementation State
 ### Implemented

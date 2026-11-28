@@ -119,7 +119,7 @@ cargo run --locked --release -- --ssh patchlook-test /home/review/repos/demo \
 
 The fixture includes 106 commits, another branch, staged/unstaged changes, renames, deleted and untracked files, binary and image files, and paths containing spaces, quotes, Unicode, and shell metacharacters. `/home/review/repos/unborn` has no commits yet. `/home/review/repos/modules` contains initialized and uninitialized submodules for navigation and shared-session tests.
 
-The live SSH tests are ignored in ordinary test runs. Run both repository and UI tests explicitly:
+The live SSH tests are ignored in ordinary test runs. Run both repository and UI tests explicitly. If you use [DriveKind](#build-cache), load `.drivekind.env` in the shell running this block so Cargo metadata locates the helper built by `cargo build`.
 
 ```sh
 PATCHLOOK_TEST_SSH_CONFIG="$PWD/dist/ssh-test/config" \
@@ -137,7 +137,13 @@ One test terminates only the fixture user's SSH worker to check disconnect/recon
 
 ### Build cache
 
-Use one Cargo target directory per checkout. Cargo defaults to the repository's `target/`. To build on an external disk, set `[build] target-dir` in a machine-local `.cargo/config.toml`, exclude that file locally, and mount the disk before building.
+Cargo defaults to the repository's `target/`. On macOS, you can register this checkout as a Cargo project in DriveKind and choose an external disk. DriveKind routes `cargo build` and `cargo test` to the selected disk when mounted, and to local storage when it is unavailable. Run `drivekind path cargo` from the checkout to see the current path. If you previously set a local `[build] target-dir`, remove that entry so DriveKind owns the choice.
+
+DriveKind generates a local `.drivekind.env` file. Load it before running commands such as `cargo run`, `cargo clippy`, or `cargo clean` so they use the selected directory. For example, in Bash or zsh:
+
+```sh
+(. ./.drivekind.env && cargo run --locked --release)
+```
 
 The `dev` profile uses `debug = "line-tables-only"` and `split-debuginfo = "packed"`; tests inherit these settings. This retains file and line information for backtraces and keeps incremental compilation enabled. Full variable inspection requires a build with more debug information.
 
@@ -157,6 +163,12 @@ This removes debug artifacts from the configured target directory and preserves 
 ```sh
 cargo build --locked --release
 python3 scripts/package.py
+```
+
+With DriveKind, run the two commands in the same environment:
+
+```sh
+(. ./.drivekind.env && cargo build --locked --release && python3 scripts/package.py)
 ```
 
 The script reads the built binary from Cargo's configured target directory and writes its output to `dist/`:
