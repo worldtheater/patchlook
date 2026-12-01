@@ -5116,6 +5116,7 @@ name = "patchlook"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "chrono",
  "directories",
  "embed-resource",
  "flume",

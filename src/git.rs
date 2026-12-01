@@ -1,4 +1,5 @@
 //! Git access. Local arguments go directly to Git; SSH arguments are POSIX-quoted.
+mod details;
 mod review;
 mod staging;
 mod submodules;
@@ -6,6 +7,7 @@ mod transport;
 mod undo;
 use crate::ssh_auth::{SshHostVerification, SshSecret};
 use anyhow::{Context, Result, bail, ensure};
+pub use details::RepositoryDetails;
 pub use review::{ReviewPatch, merge_working_changes};
 pub use staging::{AccessMode, StageSelection, StagingPatch};
 use std::sync::Arc;

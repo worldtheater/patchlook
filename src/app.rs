@@ -2861,6 +2861,36 @@ impl Patchlook {
                                 this.open_saved_repository(row_path.clone(), window, cx)
                             })),
                     )
+                    .when(!remote && initialized, |row| {
+                        let root = path.path().to_owned();
+                        let name = path.name();
+                        row.child(
+                            div()
+                                .flex_none()
+                                .pr_1()
+                                .when(!selected, |slot| {
+                                    slot.invisible()
+                                        .group_hover(group.clone(), |style| style.visible())
+                                })
+                                .child(
+                                    Button::new(("repository-info", index))
+                                        .icon(IconName::Info)
+                                        .xsmall()
+                                        .custom(list_action_style(cx))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .tooltip(tr("repository_info"))
+                                        .accessibility_label(tr("repository_info"))
+                                        .on_click(move |_, window, cx| {
+                                            crate::repository_details::show(
+                                                root.clone(),
+                                                name.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                ),
+                        )
+                    })
                     .when(remote && initialized, |row| {
                         let disconnect = path.clone();
                         let reconnect = path.clone();
@@ -4699,6 +4729,70 @@ mod tests {
             assert_eq!(state.history.commits[0].subject, "Parent commit");
             assert_eq!(state.preferences.recent_repositories.len(), 3);
         });
+    }
+
+    #[gpui_kit::test]
+    fn local_repository_info_copies_the_inspected_path_without_switching(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("active");
+        let second = directory.path().join("inspected");
+        for root in [&first, &second] {
+            std::fs::create_dir(root).unwrap();
+            git(root, &["init", "-b", "main"]);
+        }
+        let active = Repository::open(&first).unwrap();
+        let inspected = Repository::open(&second).unwrap().location;
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app = test_app(window, cx);
+                    app.preferences.remember_repository(active.location.clone());
+                    app.preferences.remember_repository(inspected.clone());
+                    app.repository = Some(active.clone());
+                    app.selected_repository = Some(active.location.clone());
+                    app.view = View::Repositories;
+                    app
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let index = app
+                .read(cx)
+                .preferences
+                .recent_repositories
+                .iter()
+                .position(|entry| entry.path == inspected)
+                .unwrap();
+            window.hover(("repository", index), cx);
+            window.click(("repository-info", index), cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.find("repository-details");
+            window.click("repository-copy-path", cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                inspected.path().to_str()
+            );
+            assert_eq!(
+                app.read(cx).selected_repository.as_ref(),
+                Some(&active.location)
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let calendar = window.find("repository-activity-calendar").bounds();
+            let panel = window.find("repository-details").bounds();
+            assert!(calendar.left() > panel.left() && calendar.right() <= panel.right());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

@@ -5,6 +5,7 @@ mod change_tree;
 mod file_icons;
 mod image_diff;
 mod remote_repository;
+mod repository_details;
 mod ssh_host;
 mod strings;
 mod text_compare;

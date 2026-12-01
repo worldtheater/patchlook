@@ -203,6 +203,10 @@ impl GitCommand {
         self.inner.args(args);
         self
     }
+    pub(super) fn env(&mut self, key: &str, value: &str) -> &mut Self {
+        self.inner.env(key, value);
+        self
+    }
     pub(super) fn stdin(&mut self, io: Stdio) -> &mut Self {
         self.inner.stdin(io);
         self
