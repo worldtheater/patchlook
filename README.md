@@ -57,9 +57,15 @@ macOS release builds are signed and notarized. Linux packages are built on Ubunt
 
 1. Choose **Open repository** for a local repository, or [connect via SSH](#connect-to-a-linux-server) for a remote one.
 2. Use **Changes** to review your working tree and staging area, or **History** to inspect commits.
-3. Use **Repos** to switch repositories or browse another branch.
+3. Use **Repos** to switch repositories or browse another branch. Search **Recent** by repository name or path, or search **Branches** by branch name. Both lists filter as you type. For example, `dev master` shows entries containing either word, regardless of case.
+
+In the unfiltered history, click one commit and Shift-click another to review the net changes in the inclusive range. The file list compares the oldest commit’s first parent with the newest commit. The endpoints must be on the same line of history. The changed files stay visible when you open a diff. Use the up and down arrows above the diff to jump between change blocks in the selected file. The scrollbar shows changes as colored markers and the visible portion as a shaded thumb. Drag its left edge to resize it, or click a marker to jump to its change.
 
 In **v0.1.7+**, **Repos** also lists submodules beneath their parent repository. Expand the parent and select a submodule to browse it as a separate repository. Uninitialized submodules are shown but cannot be opened; initialize them with Git and refresh the parent. Staging inside a submodule affects its own index; staging its entry in the parent records only the submodule revision.
+
+Right-click a top-level repository in **Recent** and choose **Remove repository from recent list**. Its submodule entries leave the list with it. The checkout stays on disk, and adding the parent again rediscovers its submodules.
+
+Select text within a line and release the mouse to highlight matching text in the diff. Press **⌘F** on macOS or **Ctrl+F** on Windows/Linux to find text, including inside folded context. Press Enter or Shift+Enter to move between matches.
 
 Refresh after making changes in another tool. Branch browsing uses the opened repository's Git references; fetch updates with your usual Git client.
 
@@ -75,7 +81,9 @@ Available in **v0.1.6+**. Remote repositories are always read-only.
 2. Choose **Password** or **SSH key**. Leave the key file empty to use default keys or your SSH agent.
 3. Verify the server fingerprint against a trusted source on first connection, then choose **Trust and connect**. The confirmed key is remembered for later connections.
 
-Passwords and key passphrases are not saved. Switching repositories keeps the connection; use the remote entry's menu to disconnect or reconnect. Closing the window ends its connections. SSH config files are optional and belong under **Advanced options**.
+**Recent** can hold repositories on multiple SSH servers. Switching repositories retains their connections. Use a remote entry's menu to disconnect or reconnect. Closing the window ends its connections. Optional SSH config files are under **Advanced options**.
+
+Select **Remember credentials in the system keyring** to save a password or key passphrase after a successful connection. When you reopen the saved entry, leave the credential field blank to use it. Clear the checkbox and connect successfully to forget that credential. On Linux, this option requires a Secret Service keyring.
 
 ### Stage changes
 
@@ -100,10 +108,15 @@ Use ordinary `git commit` without `-a` or file arguments to commit exactly the s
 
 ## Keyboard shortcuts
 
+Open **Keyboard Shortcuts** from the application menu to change the review shortcuts or restore their defaults. Shortcuts apply in Patchlook. Change navigation requires focus in the diff, and file switching also works from the changed-files list.
+
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
 | Open repository | `⌘ O` | `Ctrl O` |
 | Refresh | `⌘ R` / `F5` | `Ctrl R` / `F5` |
+| Find in diff | `⌘ F` | `Ctrl F` |
+| Previous / next change | `⌘ ↑` / `⌘ ↓` | `Ctrl ↑` / `Ctrl ↓` |
+| Previous / next changed file | `⌥⌘ ←` / `⌥⌘ →` | `Ctrl Shift ←` / `Ctrl Shift →` |
 | Copy selection | `⌘ C` | `Ctrl C` |
 | Select all in the current diff pane | `⌘ A` | `Ctrl A` |
 | Navigate the file tree | Arrow keys | Arrow keys |

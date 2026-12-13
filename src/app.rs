@@ -1,7 +1,13 @@
 use crate::{
     change_tree::{ChangeTree, file_status_color, stats_label},
+    diff_overview,
+    diff_search::{DiffSearch, FindInDiff},
     file_icons::file_icon,
     image_diff::{ImageDiff, ImageVersions, image_format},
+    shortcuts::{
+        self, NextChange, NextChangedFile, PreviousChange, PreviousChangedFile, ShortcutOverrides,
+        ShowShortcuts,
+    },
     strings::tr,
     ui::{
         DIFF_INLINE_MAX_LINE_BYTES, DisplaySettings, apply_appearance, apply_language, icon_button,
@@ -22,7 +28,7 @@ use gpui_kit::{
         },
         h_flex,
         input::{Input, InputEvent as TextInputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
         resizable::{h_resizable, resizable_panel, v_resizable},
         scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode},
         tooltip::Tooltip,
@@ -39,6 +45,7 @@ use patchlook::{
         merge_working_changes,
     },
     preferences::{Appearance, Language, Layout, Preferences},
+    ssh_credentials::CredentialChange,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -73,7 +80,10 @@ enum ChangeOperation {
 }
 
 enum FileContent {
-    Text(Vec<DiffFile>, Option<Arc<ReviewPatch>>),
+    Text {
+        diffs: Vec<DiffFile>,
+        review: Option<Arc<ReviewPatch>>,
+    },
     Image(ImageVersions),
 }
 
@@ -88,23 +98,26 @@ impl FileContent {
             if commit.is_none() {
                 Self::from_review(repo.review_patch(change)?)
             } else {
-                Ok(Self::Text(
-                    DiffFile::parse(&repo.patch(change, commit)?)?,
-                    None,
-                ))
+                Ok(Self::Text {
+                    diffs: DiffFile::parse(&repo.patch(change, commit)?)?,
+                    review: None,
+                })
             }
         }
     }
 
     fn from_review(review: ReviewPatch) -> anyhow::Result<Self> {
-        let files = review
+        let diffs = review
             .patches()
             .map(DiffFile::parse)
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .flatten()
             .collect();
-        Ok(Self::Text(files, Some(Arc::new(review))))
+        Ok(Self::Text {
+            diffs,
+            review: Some(Arc::new(review)),
+        })
     }
 }
 
@@ -220,7 +233,10 @@ impl PreparedChanges {
                 }
             });
         let mut counts = HashMap::new();
-        if let Some(Ok(FileContent::Text(_, Some(review)))) = &preview
+        if let Some(Ok(FileContent::Text {
+            review: Some(review),
+            ..
+        })) = &preview
             && let Some(stats) = review.text_stats()
         {
             counts.insert(merged[preview_index.unwrap()].path.clone(), Some(stats));
@@ -231,7 +247,10 @@ impl PreparedChanges {
             .map(|(index, change)| {
                 if change.area == Area::Partial {
                     if preview_index == Some(index)
-                        && let Some(Ok(FileContent::Text(_, Some(review)))) = &preview
+                        && let Some(Ok(FileContent::Text {
+                            review: Some(review),
+                            ..
+                        })) = &preview
                     {
                         return Ok(Some(review.progress()));
                     }
@@ -297,10 +316,11 @@ struct ChangeState {
     file_scroll: UniformListScrollHandle,
     selected_file: Option<usize>,
     diff: Entity<DiffState>,
+    find: Entity<DiffSearch>,
     staging_patch: Option<Arc<ReviewPatch>>,
     image: Option<Entity<ImageDiff>>,
     image_subscription: Option<Subscription>,
-    _diff_subscription: Subscription,
+    _diff_subscriptions: [Subscription; 2],
     files_loading: bool,
     patch_loading: bool,
     empty_patch: bool,
@@ -317,7 +337,11 @@ impl ChangeState {
                 .with_mode(diff_mode(layout))
                 .with_inline_max_line_length(DIFF_INLINE_MAX_LINE_BYTES)
         });
-        let subscription = cx.observe(&diff, |_, _, cx| cx.notify());
+        let find = cx.new(|cx| DiffSearch::new(diff.clone(), cx));
+        let subscriptions = [
+            cx.observe(&diff, |_, _, cx| cx.notify()),
+            cx.observe(&find, |_, _, cx| cx.notify()),
+        ];
         Self {
             loaded: false,
             changes: Vec::new(),
@@ -328,10 +352,11 @@ impl ChangeState {
             file_scroll: UniformListScrollHandle::new(),
             selected_file: None,
             diff,
+            find,
             staging_patch: None,
             image: None,
             image_subscription: None,
-            _diff_subscription: subscription,
+            _diff_subscriptions: subscriptions,
             files_loading: false,
             patch_loading: false,
             empty_patch: false,
@@ -355,10 +380,17 @@ impl ChangeState {
     }
 }
 
+struct HistoryRange {
+    end: usize,
+    comparison: Commit,
+}
+
 struct HistoryState {
     files: ChangeState,
     commits: Vec<Commit>,
     selected_commit: Option<usize>,
+    pending_commit: Option<usize>,
+    range: Option<HistoryRange>,
     has_more: bool,
     revision: Option<String>,
     query: String,
@@ -374,6 +406,8 @@ impl HistoryState {
             files: ChangeState::new(layout, cx),
             commits: Vec::new(),
             selected_commit: None,
+            pending_commit: None,
+            range: None,
             has_more: false,
             revision: None,
             query: String::new(),
@@ -382,6 +416,20 @@ impl HistoryState {
             loading: false,
             load_task: None,
         }
+    }
+
+    fn comparison(&self) -> Option<&Commit> {
+        if let Some(range) = &self.range {
+            return Some(&range.comparison);
+        }
+        self.selected_commit
+            .and_then(|index| self.commits.get(index))
+    }
+
+    fn selected_rows(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let anchor = self.selected_commit?;
+        let end = self.range.as_ref().map_or(anchor, |range| range.end);
+        Some(anchor.min(end)..=anchor.max(end))
     }
 }
 
@@ -396,6 +444,7 @@ pub struct Patchlook {
     write_task: Option<Task<()>>,
     write_history: WriteHistory,
     preferences: Preferences,
+    diff_overview_width: Pixels,
     about: Entity<crate::about::AboutPanel>,
     external_files: Vec<tempfile::TempDir>,
     #[cfg(test)]
@@ -409,13 +458,14 @@ pub struct Patchlook {
     branch: String,
     branches: Vec<Branch>,
     repository_scroll: ScrollHandle,
+    repository_search: Entity<InputState>,
     collapsed_repository_groups: [bool; 2],
     collapsed_repositories: HashSet<RepositoryLocation>,
     branch_scroll: UniformListScrollHandle,
+    branch_search: Entity<InputState>,
     view: View,
     working: ChangeState,
     history: HistoryState,
-    repository_preview: bool,
     history_search: Entity<InputState>,
     commit_copied: bool,
     copy_feedback_task: Option<Task<()>>,
@@ -449,8 +499,13 @@ impl Patchlook {
     ) -> Self {
         DisplaySettings::initialize(&preferences, cx);
         DisplaySettings::get(cx).copy_to(&mut preferences);
+        shortcuts::install(&preferences.shortcuts, cx);
         apply_appearance(preferences.appearance, window, cx);
         apply_language(preferences.language, cx);
+        let repository_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("search_repositories")));
+        let branch_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("search_branches")));
         let history_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("search_commits_placeholder")));
         let subscriptions = vec![
@@ -458,6 +513,19 @@ impl Patchlook {
                 DisplaySettings::get(cx).copy_to(&mut this.preferences);
                 this.update_translations(window, cx);
                 cx.notify();
+            }),
+            cx.subscribe(&repository_search, |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Change) {
+                    this.repository_scroll.set_offset(Point::default());
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&branch_search, |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Change) {
+                    this.branch_scroll
+                        .scroll_to_item_strict(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
             }),
             cx.subscribe(&history_search, |this, input, event, cx| {
                 if matches!(event, TextInputEvent::PressEnter { .. })
@@ -476,12 +544,7 @@ impl Patchlook {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() && this.preferences.language == Language::System {
                     apply_language(Language::System, cx);
-                    if let Some(tree) = &this.working.change_tree {
-                        tree.update_group_labels(cx);
-                    }
-                    this.history_search.update(cx, |input, cx| {
-                        input.set_placeholder(tr("search_commits_placeholder"), window, cx);
-                    });
+                    this.update_translations(window, cx);
                 }
             }),
         ];
@@ -508,6 +571,7 @@ impl Patchlook {
             working: ChangeState::new(preferences.layout, cx),
             history: HistoryState::new(preferences.layout, cx),
             preferences,
+            diff_overview_width: diff_overview::DEFAULT_WIDTH,
             about: cx.new(crate::about::AboutPanel::new),
             host_verification: crate::ssh_host::HostVerification::new(window, cx),
             external_files: Vec::new(),
@@ -521,11 +585,12 @@ impl Patchlook {
             branch: String::new(),
             branches: vec![],
             repository_scroll: ScrollHandle::new(),
+            repository_search,
             collapsed_repository_groups: [false; 2],
             collapsed_repositories: HashSet::new(),
             branch_scroll: UniformListScrollHandle::new(),
+            branch_search,
             view,
-            repository_preview: false,
 
             history_search,
 
@@ -552,14 +617,46 @@ impl Patchlook {
         self.about.update(cx, |about, cx| about.show(window, cx));
     }
 
-    fn save_preferences(&mut self) {
+    fn show_shortcuts(&mut self, _: &ShowShortcuts, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        shortcuts::show(
+            self.preferences.shortcuts.clone(),
+            move |overrides, cx| app.update(cx, |this, cx| this.save_shortcuts(overrides, cx))?,
+            window,
+            cx,
+        );
+    }
+
+    fn save_shortcuts(
+        &mut self,
+        overrides: ShortcutOverrides,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let previous = std::mem::replace(&mut self.preferences.shortcuts, overrides);
+        if let Err(error) = self.write_preferences() {
+            self.preferences.shortcuts = previous;
+            return Err(error);
+        }
+        shortcuts::install(&self.preferences.shortcuts, cx);
+        crate::update_menus(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    fn write_preferences(&self) -> anyhow::Result<()> {
         #[cfg(not(test))]
-        let result = self.preferences.write();
+        {
+            self.preferences.write()
+        }
         #[cfg(test)]
-        let result = self
-            .preferences
-            .write_to(&self.preferences_directory.path().join("preferences.json"));
-        if let Err(error) = result {
+        {
+            self.preferences
+                .write_to(&self.preferences_directory.path().join("preferences.json"))
+        }
+    }
+
+    fn save_preferences(&mut self) {
+        if let Err(error) = self.write_preferences() {
             self.error = Some(format!("{}: {error:#}", tr("settings_failed")));
         }
     }
@@ -1142,12 +1239,19 @@ impl Patchlook {
                         ),
                 )
                 .on_ok(move |_, _, cx| match form.read(cx).connection(cx) {
-                    Ok((target, secret)) => {
+                    Ok(connection) => {
                         let _ = app.update(cx, |this, cx| {
-                            this.preferences.ssh_input_history.remember(&target);
+                            this.preferences
+                                .ssh_input_history
+                                .remember(&connection.target);
                             this.save_preferences();
                             this.view = View::Repositories;
-                            this.load_repository(target, secret, cx);
+                            this.load_repository(
+                                connection.target,
+                                connection.secret,
+                                connection.credentials,
+                                cx,
+                            );
                         });
                         true
                     }
@@ -1186,13 +1290,11 @@ impl Patchlook {
     }
 
     fn current_commit(&self) -> Option<&Commit> {
-        (self.view.source() == Source::History)
-            .then(|| {
-                self.history
-                    .selected_commit
-                    .and_then(|i| self.history.commits.get(i))
-            })
-            .flatten()
+        if self.view.source() == Source::History && self.history.range.is_none() {
+            self.history.comparison()
+        } else {
+            None
+        }
     }
 
     fn visible_error(&self) -> Option<&String> {
@@ -1239,7 +1341,7 @@ impl Patchlook {
             cx.notify();
             return;
         }
-        self.load_repository(path, None, cx);
+        self.load_repository(path, None, None, cx);
     }
 
     /// Opening/refreshing a repository replaces its two snapshots. Tab changes never call this.
@@ -1247,6 +1349,7 @@ impl Patchlook {
         &mut self,
         path: RepositoryLocation,
         secret: Option<patchlook::ssh_auth::SshSecret>,
+        credentials: Option<CredentialChange>,
         cx: &mut Context<Self>,
     ) {
         if self.write_task.is_some() {
@@ -1261,6 +1364,7 @@ impl Patchlook {
         }
         self.working.cancel_pending();
         self.history.files.cancel_pending();
+        self.history.pending_commit = None;
         self.history.load_task = None;
         self.history.loading = false;
         self.loading = true;
@@ -1292,7 +1396,7 @@ impl Patchlook {
                             path.clone(),
                             secret,
                             Some(verification?),
-                            control,
+                            control.clone(),
                         )?,
                     };
                     if is_submodule {
@@ -1320,14 +1424,36 @@ impl Patchlook {
                     let commit = page.as_ref().and_then(|page| page.commits.first());
                     let prepared =
                         PreparedChanges::load(&repo, changes, commit, preview.then_some(0))?;
-                    anyhow::Ok((repo, submodules, branch, branches, page, prepared))
+                    let credential_update_failed = match (credentials, &path) {
+                        (Some(change), RepositoryLocation::Ssh { options, .. }) => {
+                            change.apply(options, &control).is_err()
+                        }
+                        _ => false,
+                    };
+                    anyhow::Ok((
+                        repo,
+                        submodules,
+                        branch,
+                        branches,
+                        page,
+                        prepared,
+                        credential_update_failed,
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 this.pending_connection = None;
                 match result {
-                    Ok((repo, submodules, branch, branches, page, prepared)) => {
+                    Ok((
+                        repo,
+                        submodules,
+                        branch,
+                        branches,
+                        page,
+                        prepared,
+                        credential_update_failed,
+                    )) => {
                         if repo.is_remote() {
                             if !reuses_connection
                                 && let Some(old) = this.connected_repository(&requested)
@@ -1347,7 +1473,6 @@ impl Patchlook {
                         let query = std::mem::take(&mut this.history.query);
                         this.history = HistoryState::new(this.preferences.layout, cx);
                         this.history.query = query;
-                        this.repository_preview = false;
                         this.reset_copy_feedback();
                         let requested_branch = this
                             .preferences
@@ -1384,6 +1509,9 @@ impl Patchlook {
                                 (!this.history.commits.is_empty()).then_some(0);
                         }
                         this.apply_changes(source, prepared, cx);
+                        if credential_update_failed {
+                            this.error = Some(tr("ssh_credential_failed").to_owned());
+                        }
                     }
                     Err(error) => {
                         let error = format!("{}: {error:#}", tr("load_failed"));
@@ -1401,7 +1529,7 @@ impl Patchlook {
 
     pub fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(repo) = &self.repository {
-            self.load_repository(repo.location.clone(), None, cx);
+            self.load_repository(repo.location.clone(), None, None, cx);
         }
     }
 
@@ -1482,53 +1610,42 @@ impl Patchlook {
         self.branch_scroll = UniformListScrollHandle::new();
         self.working = ChangeState::new(self.preferences.layout, cx);
         self.history = HistoryState::new(self.preferences.layout, cx);
-        self.repository_preview = false;
         self.reset_copy_feedback();
         self.error = None;
+        self.branch_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.history_search
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
-    fn remove_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_repository(
+        &mut self,
+        path: &RepositoryLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.loading || self.write_task.is_some() {
             return;
         }
-        let Some(index) = self.selected_repository.as_ref().and_then(|path| {
-            if self.preferences.submodule(path).is_some() {
-                return None;
-            }
-            self.preferences
-                .recent_repositories
-                .iter()
-                .position(|entry| &entry.path == path)
-        }) else {
-            return;
-        };
-        let path = self.preferences.recent_repositories[index].path.clone();
-        if let Some(repo) = self.connected_repository(&path) {
-            self.remote_sessions
-                .retain(|_, other| !repo.shares_connection(other));
-            repo.disconnect();
-        }
-        let removed = self.preferences.remove_repository_tree(&path);
-        for path in &removed {
-            self.remote_errors.remove(path);
-            self.collapsed_repositories.remove(path);
-        }
-        let next = self
+        let Some(index) = self
             .preferences
             .recent_repositories
             .iter()
             .filter(|entry| entry.submodule.is_none())
-            .nth(index)
-            .or_else(|| {
-                self.preferences
-                    .recent_repositories
-                    .iter()
-                    .rfind(|entry| entry.submodule.is_none())
-            })
-            .map(|entry| entry.path.clone());
-
+            .position(|entry| &entry.path == path)
+        else {
+            return;
+        };
+        if let Some(repo) = self.connected_repository(path) {
+            self.remote_sessions
+                .retain(|_, other| !repo.shares_connection(other));
+            repo.disconnect();
+        }
+        let removed = self.preferences.remove_repository_tree(path);
+        for path in &removed {
+            self.remote_errors.remove(path);
+            self.collapsed_repositories.remove(path);
+        }
         if self
             .repository
             .as_ref()
@@ -1536,7 +1653,26 @@ impl Patchlook {
         {
             self.clear_repository(window, cx);
         }
-        self.selected_repository = next.clone();
+        let next = if self
+            .selected_repository
+            .as_ref()
+            .is_some_and(|path| removed.contains(path))
+        {
+            let mut roots = self
+                .preferences
+                .recent_repositories
+                .iter()
+                .filter(|entry| entry.submodule.is_none());
+            let next = roots
+                .clone()
+                .nth(index)
+                .or_else(|| roots.next_back())
+                .map(|entry| entry.path.clone());
+            self.selected_repository = next.clone();
+            next
+        } else {
+            None
+        };
         self.save_preferences();
         if let Some(path) = next {
             self.open_saved_repository(path, window, cx);
@@ -1549,9 +1685,6 @@ impl Patchlook {
             return;
         }
         self.view = view;
-        if view == View::Repositories {
-            self.repository_preview = false;
-        }
         self.ensure_view_loaded(cx);
         cx.notify();
     }
@@ -1635,6 +1768,7 @@ impl Patchlook {
         self.history.load_task = None;
         if reset {
             self.history.files.cancel_pending();
+            self.history.pending_commit = None;
         }
         self.history.loading = true;
         self.history.files.error = None;
@@ -1673,8 +1807,8 @@ impl Patchlook {
                         if reset {
                             this.reset_copy_feedback();
                             this.history.commits.clear();
+                            this.history.range = None;
                             this.history.scroll = UniformListScrollHandle::new();
-                            this.repository_preview = false;
                         }
                         this.history.revision = page.revision;
                         this.history.commits.extend(page.commits);
@@ -1716,11 +1850,21 @@ impl Patchlook {
         self.commit_copied = false;
     }
 
-    fn select_commit(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn select_commit(&mut self, index: usize, extend: bool, cx: &mut Context<Self>) {
         if self.loading || self.history.loading {
             return;
         }
-        if self.history.selected_commit == Some(index)
+        let anchor = if extend && self.history.query.is_empty() {
+            self.history
+                .pending_commit
+                .or(self.history.selected_commit)
+                .unwrap_or(index)
+        } else {
+            index
+        };
+        let end = (anchor != index).then_some(index);
+        if self.history.selected_commit == Some(anchor)
+            && self.history.range.as_ref().map(|range| range.end) == end
             && self.history.files.loaded
             && !self.history.files.files_loading
             && self.history.files.error.is_none()
@@ -1730,25 +1874,38 @@ impl Patchlook {
         let Some(repo) = self.repository.clone() else {
             return;
         };
-        let commit = self.history.commits[index].clone();
+        let newest = self.history.commits[anchor.min(index)].clone();
+        let oldest = end.map(|_| self.history.commits[anchor.max(index)].clone());
         self.history.files.cancel_pending();
+        self.history.pending_commit = Some(anchor);
         self.history.files.files_loading = true;
         self.history.files.error = None;
         let preview = self.view == View::History;
         self.history.files.load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let changes = repo.commit_changes(&commit)?;
-                    PreparedChanges::load(&repo, changes, Some(&commit), preview.then_some(0))
+                    let comparison = match oldest {
+                        Some(oldest) => repo.compare_commit_range(&oldest, &newest)?,
+                        None => newest,
+                    };
+                    let changes = repo.commit_changes(&comparison)?;
+                    let prepared = PreparedChanges::load(
+                        &repo,
+                        changes,
+                        Some(&comparison),
+                        preview.then_some(0),
+                    )?;
+                    Ok::<_, anyhow::Error>((prepared, comparison))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.history.pending_commit = None;
                 this.history.files.files_loading = false;
                 match result {
-                    Ok(prepared) => {
+                    Ok((prepared, comparison)) => {
                         this.reset_copy_feedback();
-                        this.repository_preview = false;
-                        this.history.selected_commit = Some(index);
+                        this.history.selected_commit = Some(anchor);
+                        this.history.range = end.map(|end| HistoryRange { end, comparison });
                         this.apply_changes(Source::History, prepared, cx);
                         if this.view == View::History {
                             this.ensure_history_preview(cx);
@@ -1837,7 +1994,7 @@ impl Patchlook {
         match result {
             Ok(content) => {
                 let (diffs, image, staging) = match content {
-                    FileContent::Text(diffs, staging) => (diffs, None, staging),
+                    FileContent::Text { diffs, review } => (diffs, None, review),
                     FileContent::Image(image) => (Vec::new(), Some(image), None),
                 };
                 let same_content = stable_side.is_some()
@@ -1895,22 +2052,31 @@ impl Patchlook {
         if self.loading || self.active_files().files_loading {
             return;
         }
-        if self.view == View::Repositories {
-            if !self.repository_preview {
-                let files = &mut self.history.files;
-                // Entering from the tree must not reveal another file's retained preview.
-                // A pending selection may still be displaying the previously loaded file.
-                if files.selected_file != Some(index) || files.patch_loading {
-                    files.diff.update(cx, |diff, cx| diff.set_files([], cx));
-                    files.image = None;
-                    files.image_subscription = None;
-                    files.empty_patch = false;
-                }
-            }
-            self.repository_preview = true;
-        }
         self.select_source_file(self.view.source(), index, cx);
         cx.notify();
+    }
+
+    fn adjacent_changed_file(&mut self, next: bool, cx: &mut Context<Self>) {
+        let files = self.active_files();
+        let tree_order = files
+            .change_tree
+            .as_ref()
+            .filter(|_| self.view == View::Repositories || self.preferences.tree_file_list)
+            .map(ChangeTree::file_order);
+        let count = tree_order.map_or(files.changes.len(), <[usize]>::len);
+        let position = files.selected_file.and_then(|index| match tree_order {
+            Some(order) => order.iter().position(|file| *file == index),
+            None => Some(index),
+        });
+        let target = match (position, next) {
+            (Some(position), true) => (position + 1 < count).then_some(position + 1),
+            (Some(position), false) => position.checked_sub(1),
+            (None, true) => (count > 0).then_some(0),
+            (None, false) => count.checked_sub(1),
+        };
+        if let Some(target) = target {
+            self.select_file(tree_order.map_or(target, |order| order[target]), cx);
+        }
     }
 
     fn select_source_file(&mut self, source: Source, index: usize, cx: &mut Context<Self>) {
@@ -1926,9 +2092,7 @@ impl Patchlook {
             return;
         };
         let commit = if source == Source::History {
-            self.history
-                .selected_commit
-                .map(|i| self.history.commits[i].clone())
+            self.history.comparison().cloned()
         } else {
             None
         };
@@ -1965,19 +2129,6 @@ impl Patchlook {
                 cx.notify();
             });
         }));
-    }
-
-    fn previous_file(&self) -> Option<usize> {
-        self.active_files()
-            .selected_file
-            .and_then(|index| index.checked_sub(1))
-    }
-
-    fn next_file(&self) -> Option<usize> {
-        self.active_files()
-            .selected_file
-            .map(|index| index + 1)
-            .filter(|index| *index < self.active_files().changes.len())
     }
 
     fn commit_message_button(&self, cx: &mut Context<Self>) -> Button {
@@ -2063,9 +2214,24 @@ impl Patchlook {
         if let Some(tree) = &self.working.change_tree {
             tree.update_group_labels(cx);
         }
-        self.history_search.update(cx, |input, cx| {
-            input.set_placeholder(tr("search_commits_placeholder"), window, cx);
-        });
+        for (input, label) in [
+            (&self.repository_search, "search_repositories"),
+            (&self.branch_search, "search_branches"),
+            (&self.history_search, "search_commits_placeholder"),
+        ] {
+            input.update(cx, |input, cx| input.set_placeholder(tr(label), window, cx));
+        }
+        for files in [&self.working, &self.history.files] {
+            files
+                .find
+                .update(cx, |find, cx| find.update_placeholder(window, cx));
+        }
+    }
+
+    fn find_in_diff(&mut self, _: &FindInDiff, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_files()
+            .find
+            .update(cx, |find, cx| find.open(window, cx));
     }
 }
 
@@ -2181,6 +2347,28 @@ fn list_scrollbar(id: &'static str, handle: &(impl ScrollbarHandle + Clone)) -> 
     )
 }
 
+fn sidebar_search_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+fn matches_any_term(text: &str, terms: &[String]) -> bool {
+    let text = text.to_lowercase();
+    terms.iter().any(|term| text.contains(term))
+}
+
+fn empty_search_results(id: &'static str, label: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .absolute()
+        .inset_0()
+        .px_3()
+        .py_2()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(tr(label))
+}
+
 impl Patchlook {
     fn access_mode_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let read_only = self.access_mode == AccessMode::ReadOnly;
@@ -2256,6 +2444,7 @@ impl Patchlook {
                     )
                     .separator()
                     .menu(tr("about"), Box::new(About))
+                    .menu(tr("keyboard_shortcuts"), Box::new(ShowShortcuts))
                     .separator()
                     .menu(tr("quit"), Box::new(Quit))
                 }),
@@ -2284,7 +2473,11 @@ impl Patchlook {
         Some(FileToOpen {
             repository: self.repository.clone()?,
             change: files.changes.get(files.selected_file?)?.clone(),
-            commit: self.current_commit().cloned(),
+            commit: if self.view.source() == Source::History {
+                self.history.comparison().cloned()
+            } else {
+                None
+            },
         })
     }
 
@@ -2486,18 +2679,46 @@ impl Patchlook {
         )
     }
 
+    fn matching_repositories(&self, terms: &[String]) -> HashSet<&RepositoryLocation> {
+        let repositories = &self.preferences.recent_repositories;
+        let parents: HashMap<_, _> = repositories
+            .iter()
+            .filter_map(|entry| {
+                let module = entry.submodule.as_ref()?;
+                Some((&entry.path, &module.parent))
+            })
+            .collect();
+        let mut matching = HashSet::new();
+        for entry in repositories
+            .iter()
+            .filter(|entry| matches_any_term(&entry.path.to_string(), terms))
+        {
+            let mut path = &entry.path;
+            while matching.insert(path) {
+                let Some(&parent) = parents.get(path) else {
+                    break;
+                };
+                path = parent;
+            }
+        }
+        matching
+    }
+
     fn repositories(&self, cx: &mut Context<Self>) -> AnyElement {
-        let has_remote = self
-            .preferences
-            .recent_repositories
-            .iter()
-            .any(|entry| entry.path.is_remote());
-        let has_local = self
-            .preferences
-            .recent_repositories
-            .iter()
-            .any(|entry| !entry.path.is_remote());
-        let show_groups = has_local && has_remote;
+        let terms = sidebar_search_terms(&self.repository_search.read(cx).value());
+        let matching = (!terms.is_empty()).then(|| self.matching_repositories(&terms));
+        let matching = matching.as_ref();
+        let searching = matching.is_some();
+        let mut groups = [Vec::new(), Vec::new()];
+        for (index, entry) in self.preferences.recent_repositories.iter().enumerate() {
+            if entry.submodule.is_none() && matching.is_none_or(|paths| paths.contains(&entry.path))
+            {
+                groups[usize::from(entry.path.is_remote())].push(index);
+            }
+        }
+        let show_groups = groups.iter().all(|entries| !entries.is_empty());
+        let count = groups.iter().map(Vec::len).sum::<usize>();
+        let groups = groups.into_iter().enumerate();
         v_flex()
             .size_full()
             .min_h_0()
@@ -2511,14 +2732,7 @@ impl Patchlook {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(tr("recent_repositories"))
-                    .child(
-                        self.preferences
-                            .recent_repositories
-                            .iter()
-                            .filter(|e| e.submodule.is_none())
-                            .count()
-                            .to_string(),
-                    )
+                    .child(count.to_string())
                     .child(div().flex_1())
                     .child(self.repository_menu("add-repository", IconName::Plus, true, cx))
                     .child(
@@ -2534,7 +2748,9 @@ impl Patchlook {
                                     || self.write_task.is_some(),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.remove_repository(window, cx)
+                                if let Some(path) = this.selected_repository.clone() {
+                                    this.remove_repository(&path, window, cx);
+                                }
                             })),
                     ),
             )
@@ -2549,23 +2765,13 @@ impl Patchlook {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.repository_scroll)
-                            .children([false, true].into_iter().filter_map(|remote| {
-                                let entries: Vec<_> = self
-                                    .preferences
-                                    .recent_repositories
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, entry)| {
-                                        entry.path.is_remote() == remote
-                                            && entry.submodule.is_none()
-                                    })
-                                    .map(|(index, _)| index)
-                                    .collect();
+                            .children(groups.filter_map(|(group, entries)| {
                                 if entries.is_empty() {
                                     return None;
                                 }
-                                let group = usize::from(remote);
-                                let expanded = !self.collapsed_repository_groups[group];
+                                let remote = group == 1;
+                                let expanded =
+                                    searching || !self.collapsed_repository_groups[group];
                                 let title = tr(if remote {
                                     "remote_repositories"
                                 } else {
@@ -2586,6 +2792,7 @@ impl Patchlook {
                                                         .hover(cx.theme().list_hover),
                                                 )
                                                 .toggled(expanded)
+                                                .disabled(searching)
                                                 .accessibility_label(title)
                                                 .w_full()
                                                 .h(px(28.))
@@ -2618,7 +2825,7 @@ impl Patchlook {
                                         })
                                         .when(!show_groups || expanded, |section| {
                                             section.children(entries.into_iter().map(|index| {
-                                                self.repository_item(index, 0, true, cx)
+                                                self.repository_item(index, 0, true, matching, cx)
                                             }))
                                         }),
                                 )
@@ -2627,8 +2834,21 @@ impl Patchlook {
                     .child(list_scrollbar(
                         "repositories-scrollbar",
                         &self.repository_scroll,
-                    )),
+                    ))
+                    .when(searching && count == 0, |list| {
+                        list.child(empty_search_results(
+                            "repository-search-empty",
+                            "no_matching_repositories",
+                            cx,
+                        ))
+                    }),
             )
+            .child(self.sidebar_search(
+                "repository-search-input",
+                "search_repositories",
+                &self.repository_search,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -2653,6 +2873,7 @@ impl Patchlook {
         index: usize,
         depth: usize,
         last: bool,
+        matching: Option<&HashSet<&RepositoryLocation>>,
         cx: &mut Context<Self>,
     ) -> Div {
         let path = &self.preferences.recent_repositories[index].path;
@@ -2661,18 +2882,28 @@ impl Patchlook {
             .recent_repositories
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.submodule.as_ref().is_some_and(|s| &s.parent == path))
+            .filter(|(_, e)| {
+                e.submodule.as_ref().is_some_and(|s| &s.parent == path)
+                    && matching.is_none_or(|paths| paths.contains(&e.path))
+            })
             .map(|(index, _)| index)
             .collect();
-        let expanded = !self.collapsed_repositories.contains(path)
+        let searching = matching.is_some();
+        let expanded = (searching || !self.collapsed_repositories.contains(path))
             && depth < self.preferences.recent_repositories.len();
         v_flex()
             .relative()
             .flex_none()
-            .child(self.repository_row(index, depth, cx))
+            .child(self.repository_row(index, depth, !children.is_empty(), searching, cx))
             .when(expanded, |group| {
                 group.children(children.iter().enumerate().map(|(position, &index)| {
-                    self.repository_item(index, depth + 1, position + 1 == children.len(), cx)
+                    self.repository_item(
+                        index,
+                        depth + 1,
+                        position + 1 == children.len(),
+                        matching,
+                        cx,
+                    )
                 }))
             })
             .when(depth > 0, |group| {
@@ -2706,16 +2937,18 @@ impl Patchlook {
             })
     }
 
-    fn repository_row(&self, index: usize, depth: usize, cx: &mut Context<Self>) -> Div {
+    fn repository_row(
+        &self,
+        index: usize,
+        depth: usize,
+        has_children: bool,
+        searching: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let entry = &self.preferences.recent_repositories[index];
         let path = entry.path.clone();
         let initialized = entry.submodule.as_ref().is_none_or(|s| s.initialized);
         let submodule = entry.submodule.is_some();
-        let has_children = self
-            .preferences
-            .recent_repositories
-            .iter()
-            .any(|e| e.submodule.as_ref().is_some_and(|s| s.parent == path));
         let expanded = !self.collapsed_repositories.contains(&path);
         let selected = self.selected_repository.as_ref() == Some(&path);
         let remote = path.is_remote();
@@ -2733,7 +2966,8 @@ impl Patchlook {
             .get(&path)
             .map(|error| format!("{path}\n{error}"))
             .unwrap_or_else(|| path.to_string());
-        div()
+        let row = div()
+            .id(("repository-row", index))
             .h(px(if submodule { SUBMODULE_ROW_HEIGHT } else { 50. }))
             .flex_none()
             .px_2()
@@ -2758,7 +2992,7 @@ impl Patchlook {
                     )
                     .when(has_children || submodule, |row| {
                         row.child(div().flex_none().w(px(REPOSITORY_DISCLOSURE_WIDTH)).when(
-                            has_children,
+                            has_children && !searching,
                             |slot| {
                                 let path = path.clone();
                                 slot.child(
@@ -2954,12 +3188,68 @@ impl Patchlook {
                                 ),
                         )
                     }),
+            );
+        if submodule {
+            return row.into_any_element();
+        }
+        let app = cx.entity().downgrade();
+        let busy = self.loading || self.write_task.is_some();
+        row.context_menu(move |menu, _, _| {
+            let app = app.clone();
+            let target = path.clone();
+            menu.item(
+                PopupMenuItem::new(tr("remove_repository"))
+                    .icon(IconName::Minus)
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            app.update(cx, |this, cx| this.remove_repository(&target, window, cx));
+                    }),
+            )
+        })
+        .into_any_element()
+    }
+
+    fn sidebar_search(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .flex_none()
+            .p_2()
+            .on_action(
+                cx.listener(|this, _: &component::input::Escape, window, cx| {
+                    window.focus(&this.focus, cx);
+                }),
+            )
+            .child(
+                Input::new(input)
+                    .id(id)
+                    .aria_label(tr(label))
+                    .small()
+                    .cleanable(true)
+                    .flex_1(),
             )
     }
 
     fn branch_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let count = if self.repository.is_some() {
-            self.branches.len() + 1
+        let terms = sidebar_search_terms(&self.branch_search.read(cx).value());
+        let matching_rows = (!terms.is_empty()).then(|| {
+            self.branches
+                .iter()
+                .enumerate()
+                .filter_map(|(index, branch)| {
+                    matches_any_term(&branch.name, &terms).then_some(index + 1)
+                })
+                .collect::<Vec<_>>()
+        });
+        let branch_count = matching_rows.as_ref().map_or(self.branches.len(), Vec::len);
+        let repository_open = self.repository.is_some();
+        let row_count = if repository_open {
+            branch_count + usize::from(matching_rows.is_none())
         } else {
             0
         };
@@ -2976,7 +3266,7 @@ impl Patchlook {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(tr("branches"))
-                    .child(self.branches.len().to_string()),
+                    .child(branch_count.to_string()),
             )
             .child(
                 div()
@@ -2986,18 +3276,38 @@ impl Patchlook {
                     .child(
                         uniform_list(
                             "branches-list",
-                            count,
-                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            row_count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                                 range
-                                    .map(|index| this.branch_row(index, cx))
+                                    .map(|index| {
+                                        let row = matching_rows
+                                            .as_ref()
+                                            .map_or(index, |rows| rows[index]);
+                                        this.branch_row(row, cx)
+                                    })
                                     .collect::<Vec<_>>()
                             }),
                         )
                         .track_scroll(&self.branch_scroll)
                         .size_full(),
                     )
-                    .child(list_scrollbar("branches-scrollbar", &self.branch_scroll)),
+                    .child(list_scrollbar("branches-scrollbar", &self.branch_scroll))
+                    .when(repository_open && row_count == 0, |list| {
+                        list.child(empty_search_results(
+                            "branch-search-empty",
+                            "no_matching_branches",
+                            cx,
+                        ))
+                    }),
             )
+            .when(repository_open, |view| {
+                view.child(self.sidebar_search(
+                    "branch-search-input",
+                    "search_branches",
+                    &self.branch_search,
+                    cx,
+                ))
+            })
             .into_any_element()
     }
 
@@ -3152,6 +3462,16 @@ impl Patchlook {
                 })
             })
             .or_else(|| selected_path.map(|path| path.display().to_string()));
+        let can_navigate_changes = !self.loading
+            && !self.active_files().files_loading
+            && !self.active_files().patch_loading
+            && self
+                .active_files()
+                .diff
+                .read(cx)
+                .files()
+                .iter()
+                .any(DiffFile::has_changes);
         let folded_context = self.active_files().diff.read(cx).has_collapsed_context();
         h_flex()
             .flex_none()
@@ -3160,16 +3480,6 @@ impl Patchlook {
             .gap_1()
             .border_b(px(1. / window.scale_factor()))
             .border_color(cx.theme().border)
-            .when(self.view == View::Repositories, |row| {
-                row.child(
-                    icon_button("back-to-files", IconName::ArrowLeft, "back_to_files")
-                        .text_color(cx.theme().muted_foreground)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.repository_preview = false;
-                            cx.notify();
-                        })),
-                )
-            })
             .when_some(path, |row, path| {
                 row.child(self.open_with_menu(cx)).child(file_icon(path))
             })
@@ -3229,29 +3539,30 @@ impl Patchlook {
                 )
             })
             .child(
-                icon_button("previous-file", IconName::ChevronUp, "previous_file")
-                    .when(self.previous_file().is_some(), |button| {
-                        button.text_color(cx.theme().muted_foreground)
-                    })
-                    .disabled(self.previous_file().is_none())
+                icon_button("previous-change", IconName::ChevronUp, "previous_change")
+                    .disabled(!can_navigate_changes)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(index) = this.previous_file() {
-                            this.select_file(index, cx);
-                        }
+                        this.active_files()
+                            .diff
+                            .update(cx, DiffState::previous_change);
                     })),
             )
             .child(
-                icon_button("next-file", IconName::ChevronDown, "next_file")
-                    .when(self.next_file().is_some(), |button| {
-                        button.text_color(cx.theme().muted_foreground)
-                    })
-                    .disabled(self.next_file().is_none())
+                icon_button("next-change", IconName::ChevronDown, "next_change")
+                    .disabled(!can_navigate_changes)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(index) = this.next_file() {
-                            this.select_file(index, cx);
-                        }
+                        this.active_files().diff.update(cx, DiffState::next_change);
                     })),
             )
+            .when(self.active_files().find.read(cx).available(cx), |row| {
+                row.child(
+                    icon_button("open-diff-find", IconName::Search, "find_in_diff").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.find_in_diff(&FindInDiff, window, cx)
+                        }),
+                    ),
+                )
+            })
             .child(toolbar_divider(cx))
             .when(self.active_files().image.is_none(), |row| {
                 row.child(
@@ -3312,10 +3623,13 @@ impl Patchlook {
             .when_some(self.active_files().image.as_ref(), |row, image| {
                 row.child(ImageDiff::toolbar(image, cx))
             })
-            .when(self.current_commit().is_some(), |row| {
-                row.child(toolbar_divider(cx))
-                    .child(self.commit_message_button(cx))
-            })
+            .when(
+                self.view != View::Repositories && self.current_commit().is_some(),
+                |row| {
+                    row.child(toolbar_divider(cx))
+                        .child(self.commit_message_button(cx))
+                },
+            )
     }
 
     fn files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3328,6 +3642,7 @@ impl Patchlook {
         v_flex()
             .size_full()
             .min_h_0()
+            .key_context("ChangedFiles")
             .bg(if self.view == View::Repositories {
                 cx.theme().background
             } else {
@@ -3651,6 +3966,14 @@ impl Patchlook {
                     .text_color(cx.theme().muted_foreground)
                     .child(tr("commits"))
                     .child(self.history.commits.len().to_string())
+                    .when_some(self.history.range.as_ref(), |row, _| {
+                        let selected = self.history.selected_rows().unwrap();
+                        row.child(format!(
+                            "{} → {}",
+                            self.history.commits[*selected.end()].short_id,
+                            self.history.commits[*selected.start()].short_id
+                        ))
+                    })
                     .when(self.view != View::History, |row| {
                         row.child(div().flex_1())
                             .child(Icon::new(IconName::GitBranch).xsmall())
@@ -3758,7 +4081,11 @@ impl Patchlook {
                 .w_full()
                 .h_full()
                 .justify_start()
-                .selected(self.history.selected_commit == Some(index))
+                .selected(
+                    self.history
+                        .selected_rows()
+                        .is_some_and(|rows| rows.contains(&index)),
+                )
                 .tooltip(commit.subject.clone())
                 .accessibility_label(format!(
                     "{}, {}, {}",
@@ -3785,7 +4112,9 @@ impl Patchlook {
                                 .child(commit.date.clone()),
                         ),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.select_commit(index, cx))),
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.select_commit(index, event.modifiers().shift, cx)
+                })),
         )
     }
 
@@ -3820,11 +4149,6 @@ impl Patchlook {
             && !self.active_files().loaded
         {
             self.message("loading", None, cx)
-        } else if self.view == View::Repositories
-            && !self.repository_preview
-            && self.history.selected_commit.is_some()
-        {
-            self.files(cx)
         } else if self.active_files().patch_loading
             && self.active_files().diff.read(cx).files().is_empty()
             && self.active_files().image.is_none()
@@ -3840,7 +4164,8 @@ impl Patchlook {
         } else if let Some(image) = &self.active_files().image {
             image.clone().into_any_element()
         } else if self.active_files().selected_file.is_some() {
-            Diff::new(&self.active_files().diff)
+            let files = self.active_files();
+            let diff = Diff::new(&files.diff)
                 .line_number_selection(false)
                 .when(
                     self.staging_visible() && self.working.staging_patch.is_some(),
@@ -3916,9 +4241,22 @@ impl Patchlook {
                     })
                 })
                 .soft_wrap(self.preferences.soft_wrap)
-                .hunk_separator(DiffHunkSeparator::Wave)
-                .size_full()
-                .into_any_element()
+                .hunk_separator(DiffHunkSeparator::Wave);
+            let app = cx.entity().downgrade();
+            diff_overview::view(
+                files.find.read(cx).highlight(diff, cx),
+                &files.diff,
+                self.diff_overview_width,
+                move |width, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        if this.diff_overview_width != width {
+                            this.diff_overview_width = width;
+                            cx.notify();
+                        }
+                    });
+                },
+                cx,
+            )
         } else if self.view == View::Working && self.active_files().changes.is_empty() {
             self.message("clean_title", Some("clean_body"), cx)
         } else if self.view != View::Working && self.history.commits.is_empty() {
@@ -3927,17 +4265,22 @@ impl Patchlook {
             } else {
                 self.message("no_matching_commits", Some("no_matching_commits_body"), cx)
             }
-        } else {
+        } else if self.active_files().changes.is_empty() {
             self.message("no_files", None, cx)
+        } else {
+            self.message("select_changed_file", None, cx)
         };
         v_flex()
             .size_full()
             .min_w_0()
             .min_h_0()
             .when(
-                self.view != View::Repositories || self.repository_preview,
+                self.view != View::Repositories || self.active_files().selected_file.is_some(),
                 |view| view.child(self.diff_header(window, cx)),
             )
+            .when(self.active_files().find.read(cx).available(cx), |view| {
+                view.child(self.active_files().find.clone())
+            })
             .child(
                 div()
                     .flex_1()
@@ -4148,7 +4491,22 @@ impl Render for Patchlook {
                         resizable_panel()
                             .size(px(320.))
                             .size_range(px(210.)..px(600.))
-                            .child(self.history(cx)),
+                            .child(
+                                v_resizable("repository-commit-files")
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(0.))
+                                            .flex_grow(0.5)
+                                            .child(self.history(cx)),
+                                    )
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(0.))
+                                            .flex_grow(0.5)
+                                            .overflow_hidden()
+                                            .child(self.files(cx)),
+                                    ),
+                            ),
                     )
                     .child(
                         resizable_panel()
@@ -4189,6 +4547,22 @@ impl Render for Patchlook {
             .on_action(cx.listener(Self::open_repository))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::show_about))
+            .on_action(cx.listener(Self::find_in_diff))
+            .on_action(cx.listener(Self::show_shortcuts))
+            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
+                this.active_files()
+                    .diff
+                    .update(cx, DiffState::previous_change);
+            }))
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| {
+                this.active_files().diff.update(cx, DiffState::next_change);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousChangedFile, _, cx| {
+                this.adjacent_changed_file(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextChangedFile, _, cx| {
+                this.adjacent_changed_file(true, cx);
+            }))
             .child(self.toolbar(cx))
             .when_some(self.visible_error().cloned(), |view, error| {
                 view.child(
@@ -4232,7 +4606,7 @@ mod tests {
     use crate::strings::language_name;
     use core::prelude::v1::test;
     use gpui_kit::component::scroll::ScrollbarHandle;
-    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
     use patchlook::git::Area;
 
     #[test]
@@ -4466,6 +4840,7 @@ mod tests {
             working: ChangeState::new(Layout::Split, cx),
             history: HistoryState::new(Layout::Split, cx),
             preferences: Preferences::default(),
+            diff_overview_width: diff_overview::DEFAULT_WIDTH,
             about: cx.new(crate::about::AboutPanel::new),
             host_verification: crate::ssh_host::HostVerification::new(window, cx),
             external_files: Vec::new(),
@@ -4478,11 +4853,12 @@ mod tests {
             branch: "main".into(),
             branches: vec![],
             repository_scroll: ScrollHandle::new(),
+            repository_search: cx.new(|cx| InputState::new(window, cx)),
             collapsed_repository_groups: [false; 2],
             collapsed_repositories: HashSet::new(),
             branch_scroll: UniformListScrollHandle::new(),
+            branch_search: cx.new(|cx| InputState::new(window, cx)),
             view: View::Working,
-            repository_preview: false,
 
             history_search: cx.new(|cx| InputState::new(window, cx)),
 
@@ -4495,6 +4871,92 @@ mod tests {
             _subscriptions: vec![],
             focus: cx.focus_handle(),
         }
+    }
+
+    #[gpui_kit::test]
+    fn branch_search_filters_by_any_term_and_browses_the_matching_ref(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "main"]);
+        git(root, &["commit", "--allow-empty", "-qm", "Base"]);
+        git(root, &["branch", "feature/DeV-ui"]);
+        git(root, &["branch", "release"]);
+        git(
+            root,
+            &["update-ref", "refs/remotes/origin/master-old", "HEAD"],
+        );
+
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app =
+                        Patchlook::from_preferences(None, Preferences::default(), None, window, cx);
+                    app.view = View::Repositories;
+                    app.load(root.to_owned(), cx);
+                    app
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let (dev, master, release) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let find_index = |name: &str| {
+                    app.read(cx)
+                        .branches
+                        .iter()
+                        .position(|branch| branch.name == name)
+                        .unwrap()
+                        + 1
+                };
+                let dev = find_index("feature/DeV-ui");
+                let master = find_index("origin/master-old");
+                let release = find_index("release");
+                assert!(window.try_find("branch-search-input").is_some());
+                assert!(window.try_find(("branch", release)).is_some());
+                app.read(cx).branch_search.clone().update(cx, |input, cx| {
+                    input.replace_all("  dev   MASTER  ", window, cx);
+                });
+                (dev, master, release)
+            })
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("branch", dev)).is_some());
+            assert!(window.try_find(("branch", master)).is_some());
+            assert!(window.try_find(("branch", release)).is_none());
+            window.click(("branch", master), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(
+                app.read(cx).viewed_branch(),
+                Some("refs/remotes/origin/master-old")
+            );
+            let input = app.read(cx).branch_search.clone();
+            input.update(cx, |input, cx| input.replace_all("unmatched", window, cx));
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find_all("branch-search-empty")
+                    .iter()
+                    .any(|item| item.visible())
+            );
+            window.click("clean", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("branch", 0usize)).is_some());
+            assert!(window.try_find(("branch", release)).is_some());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -4537,6 +4999,87 @@ mod tests {
             assert_eq!(app.repository.as_ref().unwrap().location, original);
             assert_eq!(app.selected_repository.as_ref(), Some(&original));
         });
+    }
+
+    #[gpui_kit::test]
+    fn repository_search_reveals_matching_submodules_and_remote_repositories(
+        cx: &mut TestAppContext,
+    ) {
+        use patchlook::git::{SshOptions, Submodule};
+
+        cx.update(gpui_kit::init);
+        let parent = RepositoryLocation::Local("frontend".into());
+        let child = parent.join(std::path::Path::new("deps/ui-kit")).unwrap();
+        let unrelated = RepositoryLocation::Local("sandbox".into());
+        let remote = RepositoryLocation::Ssh {
+            path: "/srv/backend".into(),
+            options: SshOptions {
+                host: "labhost".into(),
+                ..Default::default()
+            },
+        };
+        let mut preferences = Preferences::default();
+        for path in [&parent, &unrelated, &remote] {
+            preferences.add_repository(path.clone());
+        }
+        preferences.remember_submodules(
+            &parent,
+            &[Submodule {
+                location: child.clone(),
+                initialized: true,
+            }],
+        );
+        let [parent_row, child_row, unrelated_row, remote_row] =
+            [&parent, &child, &unrelated, &remote].map(|path| {
+                let index = preferences
+                    .recent_repositories
+                    .iter()
+                    .position(|entry| &entry.path == path)
+                    .unwrap();
+                ("repository", index)
+            });
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app = Patchlook::from_preferences(None, preferences, None, window, cx);
+                    app.view = View::Repositories;
+                    app.collapsed_repositories.insert(parent);
+                    app.collapsed_repository_groups[1] = true;
+                    app
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("repository-search-input").is_some());
+            assert!(window.try_find(child_row).is_none());
+            assert!(window.try_find(remote_row).is_none());
+            app.read(cx)
+                .repository_search
+                .clone()
+                .update(cx, |input, cx| {
+                    input.replace_all("  DEPS/UI  LABHOST ", window, cx);
+                });
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(parent_row).is_some());
+            assert!(window.try_find(child_row).is_some());
+            assert!(window.try_find(remote_row).is_some());
+            assert!(window.try_find(unrelated_row).is_none());
+            window.click("clean", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(parent_row).is_some());
+            assert!(window.try_find(unrelated_row).is_some());
+            assert!(window.try_find(child_row).is_none());
+            assert!(window.try_find(remote_row).is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -4729,6 +5272,60 @@ mod tests {
             assert_eq!(state.history.commits[0].subject, "Parent commit");
             assert_eq!(state.preferences.recent_repositories.len(), 3);
         });
+
+        let other_directory = tempfile::tempdir().unwrap();
+        git(other_directory.path(), &["init", "-b", "main"]);
+        git(
+            other_directory.path(),
+            &["commit", "--allow-empty", "-m", "Other repository"],
+        );
+        let other = Repository::open(other_directory.path()).unwrap();
+        cx.update(|cx| app.update(cx, |app, cx| app.load(other.location.clone(), cx)));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let child_index = index(app.read(cx), &child.location);
+            window.right_click(("repository", child_index), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
+            let parent_index = index(app.read(cx), &parent.location);
+            window.right_click(("repository", parent_index), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                app.read(cx).selected_repository.as_ref(),
+                Some(&other.location)
+            );
+            let menu = window.within("popup-menu");
+            assert_eq!(menu.find(0usize).label(), Some(tr("remove_repository")));
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let state = app.read(cx);
+            assert_eq!(state.preferences.recent_repositories.len(), 1);
+            assert_eq!(state.selected_repository.as_ref(), Some(&other.location));
+            assert_eq!(state.repository.as_ref().unwrap().location, other.location);
+        });
+        assert!(parent_path.join(".git").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(child_path.join("untracked.txt")).unwrap(),
+            "child only\n"
+        );
+        cx.update(|cx| app.update(cx, |app, cx| app.load(parent.location.clone(), cx)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let preferences = &app.read(cx).preferences;
+            assert_eq!(
+                preferences.submodule(&child.location).unwrap().parent,
+                parent.location
+            );
+            assert!(preferences.submodule(&missing).is_some());
+        });
     }
 
     #[gpui_kit::test]
@@ -4828,7 +5425,9 @@ mod tests {
             .unwrap()
         });
         cx.update_window(handle, |_, window, cx| {
-            app.update(cx, |app, cx| app.load_repository(remote.clone(), None, cx));
+            app.update(cx, |app, cx| {
+                app.load_repository(remote.clone(), None, None, cx)
+            });
             assert!(app.read(cx).loading);
             assert_eq!(app.read(cx).preferences.recent_repositories.len(), 2);
             window.render_frame(cx);
@@ -4882,7 +5481,9 @@ mod tests {
         cx.update_window(handle, |_, _, cx| {
             assert!(app.read(cx).error.is_none());
             // Missing credentials fail before launching SSH; no network is used by this test.
-            app.update(cx, |app, cx| app.load_repository(remote.clone(), None, cx));
+            app.update(cx, |app, cx| {
+                app.load_repository(remote.clone(), None, None, cx)
+            });
         })
         .unwrap();
         cx.run_until_parked();
@@ -5413,6 +6014,7 @@ mod tests {
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
+                assert!(window.find("ssh-remember-credential").visible());
                 assert!(window.try_find("ssh-choose-config").is_none());
                 assert!(window.try_find("ssh-choose-key").is_none());
                 assert!(form.read(cx).secret.read(cx).presentation().is_masked());
@@ -5434,8 +6036,15 @@ mod tests {
                     );
                     assert_eq!(form.read(cx).secret.read(cx).value(), "session-only-secret");
                 }
-                let (target, secret) = form.read(cx).connection(cx).unwrap();
-                assert!(secret.is_some());
+                let connection = form.read(cx).connection(cx).unwrap();
+                assert!(connection.secret.is_some());
+                assert!(connection.credentials.is_none());
+                window.click("ssh-remember-credential", cx);
+                assert!(matches!(
+                    form.read(cx).connection(cx).unwrap().credentials,
+                    Some(CredentialChange::Remember(_))
+                ));
+                let target = connection.target;
                 let RepositoryLocation::Ssh { options, .. } = &target else {
                     unreachable!()
                 };
@@ -5542,7 +6151,7 @@ mod tests {
                         .into(),
                 )
                 .unwrap();
-                app.load_repository(parent.clone(), Some(secret), cx);
+                app.load_repository(parent.clone(), Some(secret), None, cx);
             })
         });
         cx.run_until_parked();
@@ -5592,6 +6201,9 @@ mod tests {
         });
         let config = PathBuf::from(std::env::var_os("PATCHLOOK_TEST_SSH_CONFIG").unwrap());
         let helper = PathBuf::from(std::env::var_os("PATCHLOOK_TEST_SSH_HELPER").unwrap());
+        let second_port = std::env::var("PATCHLOOK_TEST_SSH_SECOND_PORT")
+            .ok()
+            .map(|port| port.parse().expect("valid second fixture port"));
         let state = config.parent().unwrap();
         let directory = tempfile::tempdir().unwrap();
         git(directory.path(), &["init", "-b", "main"]);
@@ -5619,7 +6231,10 @@ mod tests {
             };
             let other = RepositoryLocation::Ssh {
                 path: "/home/review/repos/unborn".into(),
-                options,
+                options: SshOptions {
+                    port: second_port.or(options.port),
+                    ..options
+                },
             };
             let secret =
                 || credential.map(|value| SshSecret::new(value.into(), helper.clone()).unwrap());
@@ -5631,7 +6246,7 @@ mod tests {
             });
             cx.update(|cx| {
                 app.update(cx, |app, cx| {
-                    app.load_repository(target.clone(), secret(), cx);
+                    app.load_repository(target.clone(), secret(), None, cx);
                 })
             });
             cx.run_until_parked();
@@ -5672,7 +6287,7 @@ mod tests {
             // A second remote repository and a failed switch leave the first session alive.
             cx.update(|cx| {
                 app.update(cx, |app, cx| {
-                    app.load_repository(other.clone(), secret(), cx);
+                    app.load_repository(other.clone(), secret(), None, cx);
                 })
             });
             cx.run_until_parked();
@@ -5727,7 +6342,7 @@ mod tests {
             cx.run_until_parked();
             cx.update(|cx| {
                 app.update(cx, |app, cx| {
-                    app.load_repository(target.clone(), secret(), cx);
+                    app.load_repository(target.clone(), secret(), None, cx);
                 })
             });
             cx.run_until_parked();
@@ -7083,8 +7698,9 @@ mod tests {
             let menu = window.within("popup-menu");
             assert_eq!(menu.find(0usize).label(), Some(tr("new_text_comparison")));
             assert_eq!(menu.find(2usize).label(), Some(tr("about")));
-            assert_eq!(menu.find(4usize).label(), Some(tr("quit")));
-            assert!(menu.try_find(5usize).is_none());
+            assert_eq!(menu.find(3usize).label(), Some(tr("keyboard_shortcuts")));
+            assert_eq!(menu.find(5usize).label(), Some(tr("quit")));
+            assert!(menu.try_find(6usize).is_none());
             window.press("escape", cx);
         })
         .unwrap();
@@ -7478,6 +8094,81 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn shift_click_shows_combined_commit_range_and_click_restores_single_commit(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "main"]);
+        git(root, &["commit", "--allow-empty", "-qm", "Base"]);
+        std::fs::write(root.join("older.txt"), "Older\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "Older"]);
+        std::fs::write(root.join("newer.txt"), "Newer\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "Newer"]);
+
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app = test_app(window, cx);
+                    app.view = View::History;
+                    app.load(root.to_owned(), cx);
+                    app
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(app.read(cx).history.files.changes.len(), 1);
+            window.click_with_modifiers(
+                ("commit", 1usize),
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let state = app.read(cx);
+            let files = &state.history.files;
+            assert_eq!(files.changes.len(), 2);
+            assert_eq!(files.diff.read(cx).files()[0].path().as_str(), "newer.txt");
+            assert_eq!(state.history.selected_rows(), Some(0..=1));
+            app.update(cx, |app, cx| app.select_source_file(Source::History, 1, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let state = app.read(cx);
+            assert_eq!(
+                state.history.files.diff.read(cx).files()[0].path().as_str(),
+                "older.txt"
+            );
+            window.click(("commit", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let state = app.read(cx);
+            assert_eq!(state.history.selected_commit, Some(1));
+            assert_eq!(state.history.files.changes.len(), 1);
+            assert_eq!(
+                state.history.files.changes[0].path,
+                PathBuf::from("older.txt")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn tabs_retain_snapshots_and_route_pending_results_to_their_owner(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let directory = tempfile::tempdir().unwrap();
@@ -7584,12 +8275,8 @@ mod tests {
             window.render_frame(cx);
             window.click("tree-file-0", cx);
             window.render_frame(cx);
-            assert!(app.read(cx).repository_preview);
             assert!(!app.read(cx).history.files.patch_loading);
-            window.click("back-to-files", cx);
-            window.render_frame(cx);
-            window.click("tree-file-0", cx);
-            assert!(app.read(cx).repository_preview);
+            assert!(window.try_find("tree-file-0").is_some());
             assert_eq!(app.read(cx).history.files.diff.entity_id(), history_diff);
         })
         .unwrap();
@@ -7670,7 +8357,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn repository_tree_opens_the_requested_preview_without_revealing_cached_content(
+    fn repository_tree_stays_visible_while_switching_between_file_previews(
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
@@ -7689,7 +8376,6 @@ mod tests {
         let repo = Repository::open(root).unwrap();
         let commit = repo.history(0, None).unwrap().commits.remove(0);
 
-        // Both a cached text diff and a cached image must stay hidden at this boundary.
         for previous in [0, 2] {
             let changes = repo.commit_changes(&commit).unwrap();
             let stats = repo.file_stats(&changes, Some(&commit)).unwrap();
@@ -7729,17 +8415,12 @@ mod tests {
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 let app = app.read(cx);
-                assert!(app.repository_preview);
                 assert_eq!(app.history.files.selected_file, Some(1));
                 assert!(app.history.files.patch_loading);
-                assert!(app.history.files.diff.read(cx).files().is_empty());
-                assert!(app.history.files.image.is_none());
-                assert!(window.find_all("source").is_empty());
-                assert!(window.try_find("image-fit").is_none());
+                assert!(window.try_find("tree-file-0").is_some());
+                assert!(window.try_find("tree-file-1").is_some());
             })
             .unwrap();
-            // The first selection starts I/O without a debounce timer, while
-            // the in-flight frame above still hides the previous preview.
             cx.run_until_parked();
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
@@ -7749,51 +8430,439 @@ mod tests {
                         .as_str(),
                     "beta.rs"
                 );
-                window.click("back-to-files", cx);
-                window.render_frame(cx);
-                window.click("tree-file-1", cx);
-                window.render_frame(cx);
-                assert!(!app.read(cx).history.files.patch_loading);
-                assert_eq!(
-                    app.read(cx).history.files.diff.read(cx).files()[0]
-                        .path()
-                        .as_str(),
-                    "beta.rs"
-                );
-
-                // Switching within the preview still preserves its contents while loading.
-                app.update(cx, |app, cx| app.select_file(0, cx));
-                assert_eq!(
-                    app.read(cx).history.files.diff.read(cx).files()[0]
-                        .path()
-                        .as_str(),
-                    "beta.rs"
-                );
-                window.click("back-to-files", cx);
-                window.render_frame(cx);
+                assert!(window.try_find("tree-file-1").is_some());
                 window.click("tree-file-0", cx);
-            })
-            .unwrap();
-            cx.run_until_parked();
-            cx.update_window(handle, |_, window, cx| {
-                window.render_frame(cx);
-                // Reentering the same pending selection must not expose the previous file either.
-                assert!(app.read(cx).history.files.patch_loading);
-                assert!(app.read(cx).history.files.diff.read(cx).files().is_empty());
-                assert!(window.find_all("source").is_empty());
             })
             .unwrap();
             cx.executor().advance_clock(FILE_SELECTION_DELAY);
             cx.run_until_parked();
-            cx.update(|cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(app.read(cx).history.files.selected_file, Some(0));
                 assert_eq!(
                     app.read(cx).history.files.diff.read(cx).files()[0]
                         .path()
                         .as_str(),
                     "alpha.rs"
                 );
-            });
+                assert!(window.try_find("tree-file-0").is_some());
+                assert!(window.try_find("tree-file-1").is_some());
+            })
+            .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn diff_find_shortcut_navigates_folded_context(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("search.txt");
+        git(root, &["init", "-b", "main"]);
+        let mut lines = (1..=200)
+            .map(|i| format!("Context {i}\n"))
+            .collect::<Vec<_>>();
+        lines[39] = "first needle\n".into();
+        lines[159] = "second needle\n".into();
+        std::fs::write(&path, lines.concat()).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "Base"]);
+        lines[0] = "Changed first line\n".into();
+        lines[199] = "Changed last line\n".into();
+        std::fs::write(&path, lines.concat()).unwrap();
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app =
+                        Patchlook::from_preferences(None, Preferences::default(), None, window, cx);
+                    app.load(root.to_owned(), cx);
+                    app
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(app.read(cx).working.find.read(cx).available(cx));
+        })
+        .unwrap();
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+        cx.simulate_keystrokes(handle, shortcut);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("diff-find-input").is_some(),
+                "Find shortcut did not open the search bar"
+            );
+        })
+        .unwrap();
+        cx.simulate_input(handle, "needle");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let visible = |window: &Window, label| {
+                window
+                    .find_all("source")
+                    .iter()
+                    .any(|line| line.visible() && line.label() == Some(label))
+            };
+            assert_eq!(window.find("diff-find-count").label(), Some("1 / 2"));
+            assert!(visible(window, "first needle"));
+            window.click("diff-find-next", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("diff-find-count").label(), Some("2 / 2"));
+            assert!(visible(window, "second needle"));
+            assert!(app.read(cx).working.diff.read(cx).has_collapsed_context());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn diff_overview_places_offscreen_changes_and_jumps_to_them(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("changes.txt");
+        git(root, &["init", "-b", "main"]);
+        let mut lines = (1..=200).map(|i| format!("Line {i}\n")).collect::<Vec<_>>();
+        std::fs::write(&path, lines.concat()).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "Base"]);
+        lines.remove(39);
+        lines.insert(159, "INSERTED_NEAR_END\n".into());
+        std::fs::write(&path, lines.concat()).unwrap();
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app = test_app(window, cx);
+                    app.load(root.to_owned(), cx);
+                    app
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            app.read(cx).working.diff.clone().update(cx, |diff, cx| {
+                diff.set_context_lines(None, cx);
+                diff.scroll_to_file("changes.txt", cx);
+            });
+            window.render_frame(cx);
+            let visible = |window: &Window, label: &str| {
+                window
+                    .find_all("source")
+                    .iter()
+                    .any(|line| line.visible() && line.label() == Some(label))
+            };
+            assert!(!visible(window, "INSERTED_NEAR_END"));
+            let track = window.find("diff-overview").bounds();
+            assert!(
+                track.size.width > px(12.),
+                "the overview needs a wider default"
+            );
+            let grip = window.find("diff-overview-resize").bounds().center();
+            window.pointer_down(grip, MouseButton::Left, cx);
+            window.pointer_move(grip - point(px(12.), px(0.)), Some(MouseButton::Left), cx);
+            window.pointer_move(grip - point(px(48.), px(0.)), Some(MouseButton::Left), cx);
+            window.pointer_up(grip - point(px(48.), px(0.)), MouseButton::Left, cx);
+            let resized = window.find("diff-overview").bounds();
+            assert!(resized.size.width > track.size.width + px(20.));
+
+            let x = resized.left() + px(3.);
+            let start = point(x, resized.top() + resized.size.height * 0.05);
+            let finish = point(x, resized.top() + resized.size.height * 0.62);
+            assert!(!visible(window, "Line 128"));
+            window.drag(start, finish, cx);
+            assert!(
+                visible(window, "Line 128"),
+                "the overview thumb should scroll the diff"
+            );
+
+            let track = resized;
+            for (index, fraction, label) in [
+                (1usize, 0.80, "INSERTED_NEAR_END"),
+                (0usize, 0.20, "Line 40"),
+            ] {
+                let id = ("diff-overview-mark", index);
+                let marker = window.find(id).bounds();
+                let offset = f32::from(marker.top() - track.top()) / f32::from(track.size.height);
+                assert!((offset - fraction).abs() < 0.025, "marker at {offset}");
+                window.click(id, cx);
+                window.render_frame(cx);
+                assert!(visible(window, label), "marker did not reveal {label}");
+                assert_eq!(app.read(cx).working.selected_file, Some(0));
+            }
+
+            let grip = window.find("diff-overview-resize").bounds().center();
+            window.pointer_down(grip, MouseButton::Left, cx);
+            window.pointer_move(grip + point(px(10.), px(0.)), Some(MouseButton::Left), cx);
+            window.pointer_move(grip + point(px(36.), px(0.)), Some(MouseButton::Left), cx);
+            window.pointer_up(grip + point(px(36.), px(0.)), MouseButton::Left, cx);
+            assert!(window.find("diff-overview").bounds().size.width < track.size.width - px(20.));
+
+            let diff = app.read(cx).working.diff.clone();
+            diff.update(cx, |diff, cx| {
+                diff.set_context_lines(Some(1), cx);
+                diff.scroll_to_file("changes.txt", cx);
+            });
+            window.render_frame(cx);
+            assert!(diff.read(cx).has_collapsed_context());
+            let overview = diff.read(cx).overview();
+            assert_eq!(overview.marks().len(), 2);
+            assert_eq!(
+                overview.scroll_viewport_size().unwrap().height,
+                overview.content_size().height
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn change_buttons_and_shortcuts_jump_within_the_selected_file(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "main"]);
+        let mut lines = (1..=180).map(|i| format!("Line {i}")).collect::<Vec<_>>();
+        std::fs::write(root.join("current.txt"), lines.join("\n") + "\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "Base"]);
+        lines[39] = "FIRST_CHANGE".into();
+        lines[104] = "SECOND_CHANGE".into();
+        std::fs::write(root.join("current.txt"), lines.join("\n") + "\n").unwrap();
+        std::fs::write(root.join("other.txt"), "Other file\n").unwrap();
+
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app =
+                        Patchlook::from_preferences(None, Preferences::default(), None, window, cx);
+                    app.view = View::Working;
+                    app.load(root.to_owned(), cx);
+                    app
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            app.read(cx)
+                .active_files()
+                .diff
+                .clone()
+                .update(cx, |diff, cx| {
+                    diff.set_context_lines(None, cx);
+                    diff.scroll_to_file("current.txt", cx);
+                });
+            window.render_frame(cx);
+            for (button, expected) in [
+                ("next-change", "FIRST_CHANGE"),
+                ("next-change", "SECOND_CHANGE"),
+                ("previous-change", "FIRST_CHANGE"),
+            ] {
+                window.click(button, cx);
+                window.render_frame(cx);
+                assert!(
+                    window
+                        .find_all("source")
+                        .iter()
+                        .any(|line| { line.visible() && line.label() == Some(expected) }),
+                    "{button} did not reveal {expected}"
+                );
+                assert_eq!(app.read(cx).active_files().selected_file, Some(0));
+            }
+            let diff = app.read(cx).active_files().diff.clone();
+            window.focus(&diff.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let (previous, next) = if cfg!(target_os = "macos") {
+            ("cmd-up", "cmd-down")
+        } else {
+            ("ctrl-up", "ctrl-down")
+        };
+        cx.simulate_keystrokes(handle, next);
+        let visible = |window: &Window, label| {
+            window
+                .find_all("source")
+                .iter()
+                .any(|line| line.visible() && line.label() == Some(label))
+        };
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                visible(window, "SECOND_CHANGE"),
+                "next-change key did not jump"
+            );
+            window.click("open-diff-find", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("diff-find-input").is_some());
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(handle, previous);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                visible(window, "SECOND_CHANGE"),
+                "search focus moved the diff"
+            );
+            let diff = app.read(cx).active_files().diff.clone();
+            window.focus(&diff.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(handle, previous);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                visible(window, "FIRST_CHANGE"),
+                "previous-change key did not jump"
+            );
+        })
+        .unwrap();
+
+        let (previous_file, next_file) = if cfg!(target_os = "macos") {
+            ("alt-cmd-left", "alt-cmd-right")
+        } else {
+            ("ctrl-shift-left", "ctrl-shift-right")
+        };
+        cx.simulate_keystrokes(handle, next_file);
+        cx.update_window(handle, |_, _, cx| {
+            assert_eq!(app.read(cx).active_files().selected_file, Some(1));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let diff = app.read(cx).active_files().diff.clone();
+            assert!(diff.read(cx).focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, previous_file);
+        cx.update_window(handle, |_, _, cx| {
+            assert_eq!(app.read(cx).active_files().selected_file, Some(0));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn shortcut_settings_reject_conflicts_and_persist_rebinding(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    Patchlook::from_preferences(None, Preferences::default(), None, window, cx)
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(ShowShortcuts), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("edit-shortcut-next_change", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let (find, replacement) = if cfg!(target_os = "macos") {
+            ("cmd-f", "cmd-shift-j")
+        } else {
+            ("ctrl-f", "ctrl-shift-j")
+        };
+        cx.simulate_keystrokes(handle, find);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("shortcut-error").label(),
+                Some(tr("shortcut_in_use"))
+            );
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, replacement);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("shortcut-error").is_none());
+            window.click("edit-shortcut-refresh", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, "ctrl-f5");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("shortcut-error").is_none());
+            window.click("save-shortcuts", cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        let assert_key = |cx: &App, key: &str| {
+            let bindings = cx.key_bindings();
+            let bindings = bindings.borrow();
+            let keys = bindings
+                .bindings_for_action(&NextChange)
+                .map(|binding| binding.keystrokes()[0].unparse())
+                .collect::<Vec<_>>();
+            assert_eq!(keys, [Keystroke::parse(key).unwrap().unparse()]);
+        };
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_key(cx, replacement);
+            let keymap = cx.key_bindings();
+            let refresh_keys = keymap
+                .borrow()
+                .bindings_for_action(&Refresh)
+                .map(|binding| binding.keystrokes()[0].unparse())
+                .collect::<Vec<_>>();
+            assert_eq!(refresh_keys, ["f5", "ctrl-f5"]);
+            assert_eq!(window.focused(cx), Some(app.read(cx).focus.clone()));
+            let file = app
+                .read(cx)
+                .preferences_directory
+                .path()
+                .join("preferences.json");
+            let restored: Preferences =
+                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(
+                restored.shortcuts.get("next_change").map(String::as_str),
+                Some(replacement)
+            );
+            window.dispatch_action(Box::new(ShowShortcuts), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("reset-shortcuts", cx);
+            window.render_frame(cx);
+            window.click("save-shortcuts", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_key(cx, "secondary-down");
+            assert!(app.read(cx).preferences.shortcuts.is_empty());
+        });
     }
 
     #[gpui_kit::test]
@@ -7892,7 +8961,7 @@ mod tests {
                 scroll.offset().y < -px(20.),
                 "the scrollbar at the pane edge must receive the click"
             );
-            let header = window.find("next-file").bounds();
+            let header = window.find("next-change").bounds();
             app.update(cx, |app, cx| app.select_file(1, cx));
             assert!(app.read(cx).active_files().patch_loading);
             assert_eq!(
@@ -7902,7 +8971,7 @@ mod tests {
                 "current.rs"
             );
             window.render_frame(cx);
-            assert_eq!(header, window.find("next-file").bounds());
+            assert_eq!(header, window.find("next-change").bounds());
             assert!(
                 window
                     .find_all("source")
@@ -8048,7 +9117,7 @@ mod tests {
                 app.branches = branches;
                 app.history.commits = commits;
                 app.view = View::Repositories;
-                app.select_commit(0, cx);
+                app.select_commit(0, false, cx);
             });
             window.render_frame(cx);
         })
@@ -8063,7 +9132,7 @@ mod tests {
             let commit_row = window.find(("commit", 0usize)).bounds();
             let file_row = window.find("tree-file-0").bounds();
             assert!(repo_row.right() <= commit_row.left());
-            assert!(commit_row.right() <= file_row.left());
+            assert!(commit_row.bottom() <= file_row.top());
             // Selecting the message after searching must copy the message, not the input.
             app.update(cx, |app, cx| {
                 app.history.search_available = true;
@@ -8148,8 +9217,6 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(app.read(cx).active_files().selected_file.is_some());
-            window.click("back-to-files", cx);
-            assert!(!app.read(cx).repository_preview);
             assert_eq!(app.read(cx).active_files().selected_file, Some(0));
             assert_eq!(app.read(cx).history.selected_commit, Some(0));
             assert!(window.try_find("tree-file-0").is_some());
@@ -8367,7 +9434,7 @@ mod tests {
                 let old_patch = app.active_files_mut().diff.read(cx).files()[0]
                     .path()
                     .clone();
-                app.select_commit(1, cx);
+                app.select_commit(1, false, cx);
                 assert_eq!(app.history.selected_commit, Some(0));
                 assert_eq!(
                     app.active_files_mut()

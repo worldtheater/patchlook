@@ -463,6 +463,8 @@ pub struct Preferences {
     pub soft_wrap: bool,
     #[serde(default = "default_enabled")]
     pub show_commit_message: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 fn default_enabled() -> bool {
@@ -483,6 +485,7 @@ impl Default for Preferences {
             show_file_stats: false,
             soft_wrap: default_enabled(),
             show_commit_message: default_enabled(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }

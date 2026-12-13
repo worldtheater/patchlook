@@ -41,6 +41,7 @@ struct Node {
 pub struct ChangeTree {
     state: Entity<TreeState>,
     nodes: Rc<HashMap<SharedString, Node>>,
+    file_order: Vec<usize>,
     _subscription: Subscription,
     progress: Vec<Option<(usize, usize)>>,
 }
@@ -391,6 +392,11 @@ impl ChangeTree {
             root.children = groups;
         }
         nodes.get_mut(&root.id).unwrap().path = repository.display().to_string().into();
+        let file_order = root
+            .children
+            .iter()
+            .flat_map(|child| nodes[&child.id].files.iter().copied())
+            .collect();
         let state = cx.new(|cx| TreeState::new(cx).items(vec![root]));
         let nodes = Rc::new(nodes);
         let selection_nodes = nodes.clone();
@@ -407,9 +413,14 @@ impl ChangeTree {
         Self {
             state,
             nodes,
+            file_order,
             _subscription: subscription,
             progress: Vec::new(),
         }
+    }
+
+    pub fn file_order(&self) -> &[usize] {
+        &self.file_order
     }
 
     pub fn set_progress(&mut self, progress: Vec<Option<(usize, usize)>>) {

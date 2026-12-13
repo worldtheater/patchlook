@@ -1,5 +1,7 @@
 use crate::{
-    app::{About, Quit},
+    app::{About, Quit, Refresh},
+    diff_search::{DiffSearch, FindInDiff},
+    shortcuts::{NextChange, PreviousChange},
     strings::tr,
     ui::{
         DIFF_INLINE_MAX_LINE_BYTES, DisplaySettings, apply_appearance, apply_language, icon_button,
@@ -30,12 +32,7 @@ use std::path::PathBuf;
 
 gpui_kit::actions!(
     patchlook,
-    [
-        NewTextComparison,
-        CompareText,
-        RefreshComparison,
-        CloseTextComparison
-    ]
+    [NewTextComparison, CompareText, CloseTextComparison]
 );
 
 pub fn init(cx: &mut App) {
@@ -52,8 +49,6 @@ pub fn init(cx: &mut App) {
             CompareText,
             Some("TextComparison > Input"),
         ),
-        KeyBinding::new("secondary-r", RefreshComparison, Some("TextComparison")),
-        KeyBinding::new("f5", RefreshComparison, Some("TextComparison")),
         KeyBinding::new("secondary-w", CloseTextComparison, Some("TextComparison")),
     ]);
 }
@@ -92,6 +87,7 @@ struct Source {
 pub struct TextComparison {
     sources: [Source; 2],
     diff: Entity<DiffState>,
+    find: Entity<DiffSearch>,
     result: bool,
     identical: bool,
     soft_wrap: bool,
@@ -147,8 +143,10 @@ impl TextComparison {
                 .with_mode(DiffMode::Split)
                 .with_inline_max_line_length(DIFF_INLINE_MAX_LINE_BYTES)
         });
+        let find = cx.new(|cx| DiffSearch::new(diff.clone(), cx));
         let subscriptions = vec![
             cx.observe(&diff, |_, _, cx| cx.notify()),
+            cx.observe(&find, |_, _, cx| cx.notify()),
             cx.observe_global_in::<DisplaySettings>(window, |this, window, cx| {
                 this.update_translations(window, cx);
                 cx.notify();
@@ -171,6 +169,7 @@ impl TextComparison {
         Self {
             sources,
             diff,
+            find,
             soft_wrap,
             result: false,
             identical: false,
@@ -187,6 +186,8 @@ impl TextComparison {
 
     fn update_translations(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.set_window_title(tr("text_comparison"));
+        self.find
+            .update(cx, |find, cx| find.update_placeholder(window, cx));
         for source in &self.sources {
             source.editor.update(cx, |editor, cx| {
                 editor.set_placeholder(tr("compare_placeholder"), window, cx);
@@ -385,12 +386,7 @@ impl TextComparison {
         );
     }
 
-    fn refresh_files(
-        &mut self,
-        _: &RefreshComparison,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn refresh_files(&mut self, _: &Refresh, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self
             .sources
             .iter()
@@ -811,6 +807,17 @@ impl Render for TextComparison {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::compare))
             .on_action(cx.listener(Self::refresh_files))
+            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
+                this.diff.update(cx, DiffState::previous_change);
+            }))
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| {
+                this.diff.update(cx, DiffState::next_change);
+            }))
+            .on_action(cx.listener(|this, _: &FindInDiff, window, cx| {
+                if this.result {
+                    this.find.update(cx, |find, cx| find.open(window, cx));
+                }
+            }))
             .on_action(cx.listener(|_, _: &CloseTextComparison, window, _| window.remove_window()))
             .on_action(cx.listener(|this, _: &About, window, cx| {
                 this.about.update(cx, |about, cx| about.show(window, cx));
@@ -849,9 +856,7 @@ impl Render for TextComparison {
                                     || !self.sources.iter().any(|source| source.path.is_some()),
                             )
                             .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.refresh_files(&RefreshComparison, window, cx)
-                                },
+                                |this, _, window, cx| this.refresh_files(&Refresh, window, cx),
                             )),
                         )
                         .child(div().flex_1())
@@ -894,24 +899,24 @@ impl Render for TextComparison {
                 )
             })
             .child(if self.result {
+                let diff = Diff::new(&self.diff)
+                    .header_visible(false)
+                    .line_number_selection(false)
+                    .change_indicator(DiffChangeIndicator::Bars)
+                    .hunk_separator(DiffHunkSeparator::Wave)
+                    .soft_wrap(self.soft_wrap)
+                    .when_some(
+                        cx.theme().highlight_theme.style.editor_foreground,
+                        |diff, color| diff.text_color(color),
+                    )
+                    .flex_1()
+                    .min_h_0();
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(
-                        Diff::new(&self.diff)
-                            .header_visible(false)
-                            .line_number_selection(false)
-                            .change_indicator(DiffChangeIndicator::Bars)
-                            .hunk_separator(DiffHunkSeparator::Wave)
-                            .soft_wrap(self.soft_wrap)
-                            .when_some(
-                                cx.theme().highlight_theme.style.editor_foreground,
-                                |diff, color| diff.text_color(color),
-                            )
-                            .flex_1()
-                            .min_h_0(),
-                    )
+                    .child(self.find.clone())
+                    .child(self.find.read(cx).highlight(diff, cx))
                     .into_any_element()
             } else {
                 h_flex()
@@ -938,6 +943,7 @@ mod tests {
             gpui_kit::init(cx);
             component::set_locale("en");
             init(cx);
+            crate::shortcuts::install(&Default::default(), cx);
             open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(

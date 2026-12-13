@@ -7,6 +7,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Selectable, Sizable, ThemeStyled,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         h_flex,
         input::{self, Input, InputEvent, InputState},
         v_flex,
@@ -17,9 +18,16 @@ use patchlook::{
     git::{RepositoryLocation, SshAuthentication, SshOptions},
     preferences::{SshHistoryField, SshInputHistory},
     ssh_auth::SshSecret,
+    ssh_credentials::{self, CredentialChange},
 };
 
 type RemoveHistoryHandler = Box<dyn Fn(SshHistoryField, &str, &mut App)>;
+
+pub struct ConnectionRequest {
+    pub target: RepositoryLocation,
+    pub secret: Option<SshSecret>,
+    pub credentials: Option<CredentialChange>,
+}
 
 pub struct RemoteRepositoryForm {
     pub host: Entity<InputState>,
@@ -30,6 +38,9 @@ pub struct RemoteRepositoryForm {
     pub identity: Entity<InputState>,
     pub secret: Entity<InputState>,
     pub authentication: SshAuthentication,
+    remember: Option<bool>,
+    saved_credential: Option<(SshOptions, SshSecret)>,
+    credential_load: Option<Task<()>>,
     advanced: bool,
     pub error: Option<String>,
     history: SshInputHistory,
@@ -60,6 +71,9 @@ impl RemoteRepositoryForm {
                 .new(|cx| InputState::new(window, cx).placeholder(tr("ssh_identity_placeholder"))),
             secret: cx.new(|cx| InputState::new(window, cx).masked(true)),
             authentication: SshAuthentication::Password,
+            remember: None,
+            saved_credential: None,
+            credential_load: None,
             advanced: false,
             error: None,
             history,
@@ -339,61 +353,108 @@ impl RemoteRepositoryForm {
         ] {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
+        self.remember = None;
+        self.saved_credential = None;
+        self.credential_load = None;
+        if options.authentication.requires_secret() {
+            let options = options.clone();
+            let lookup = options.clone();
+            self.credential_load = Some(cx.spawn(async move |form, cx| {
+                let saved = cx
+                    .background_spawn(async move { ssh_credentials::load(&lookup) })
+                    .await;
+                if let Ok(Some(secret)) = saved {
+                    let _ = form.update(cx, |form, cx| {
+                        form.saved_credential = Some((options, secret));
+                        cx.notify();
+                    });
+                }
+            }));
+        }
     }
 
     pub fn can_connect(&self, cx: &App) -> bool {
         self.location(cx).is_ok()
     }
 
-    fn location(&self, cx: &App) -> anyhow::Result<RepositoryLocation> {
+    fn options(&self, cx: &App) -> anyhow::Result<SshOptions> {
         let port = self.port.read(cx).value().trim().to_owned();
         let username = self.username.read(cx).value().trim().to_owned();
         let identity = self.identity.read(cx).value().trim().to_owned();
         let config = self.config.read(cx).value().trim().to_owned();
-        let secret = self.secret.read(cx).value().to_string();
         let password = self.authentication == SshAuthentication::Password;
+        Ok(SshOptions {
+            host: self.host.read(cx).value().trim().to_owned(),
+            port: if port.is_empty() {
+                None
+            } else {
+                Some(port.parse().context(tr("ssh_invalid_port"))?)
+            },
+            username: (!username.is_empty()).then_some(username),
+            identity_file: (!password && !identity.is_empty()).then(|| identity.into()),
+            config_file: (!config.is_empty()).then(|| config.into()),
+            authentication: if password {
+                SshAuthentication::Password
+            } else {
+                SshAuthentication::KeyWithPassphrase
+            },
+        })
+    }
+
+    fn saved_for(&self, options: &SshOptions) -> Option<&SshSecret> {
+        self.saved_credential
+            .as_ref()
+            .filter(|(saved_options, _)| saved_options == options)
+            .map(|(_, secret)| secret)
+    }
+
+    fn location(&self, cx: &App) -> anyhow::Result<RepositoryLocation> {
+        let mut options = self.options(cx)?;
+        let secret = self.secret.read(cx).value();
+        let has_secret = !secret.is_empty() || self.saved_for(&options).is_some();
         ensure!(
-            !password || !secret.is_empty(),
+            options.authentication != SshAuthentication::Password || has_secret,
             "{}",
             tr("ssh_password_required")
         );
         if !secret.is_empty() {
-            SshSecret::validate(&secret)?;
+            SshSecret::validate(secret.as_str())?;
+        }
+        if !has_secret {
+            options.authentication = SshAuthentication::Key;
         }
         let target = RepositoryLocation::Ssh {
             path: self.path.read(cx).value().to_string(),
-            options: SshOptions {
-                host: self.host.read(cx).value().trim().to_owned(),
-                port: if port.is_empty() {
-                    None
-                } else {
-                    Some(port.parse().context(tr("ssh_invalid_port"))?)
-                },
-                username: (!username.is_empty()).then_some(username),
-                identity_file: (!password && !identity.is_empty()).then(|| identity.into()),
-                config_file: (!config.is_empty()).then(|| config.into()),
-                authentication: if password {
-                    SshAuthentication::Password
-                } else if secret.is_empty() {
-                    SshAuthentication::Key
-                } else {
-                    SshAuthentication::KeyWithPassphrase
-                },
-            },
+            options,
         };
         target.validate()?;
         Ok(target)
     }
 
-    pub fn connection(&self, cx: &App) -> anyhow::Result<(RepositoryLocation, Option<SshSecret>)> {
+    pub fn connection(&self, cx: &App) -> anyhow::Result<ConnectionRequest> {
         let target = self.location(cx)?;
-        let secret = self.secret.read(cx).value().to_string();
-        let secret = if secret.is_empty() {
-            None
-        } else {
-            Some(SshSecret::new(secret, std::env::current_exe()?)?)
+        let RepositoryLocation::Ssh { options, .. } = &target else {
+            unreachable!()
         };
-        Ok((target, secret))
+        let saved = self.saved_for(options);
+        let typed = self.secret.read(cx).value();
+        let secret = if typed.is_empty() {
+            saved.cloned()
+        } else {
+            Some(SshSecret::new(typed.to_string(), std::env::current_exe()?)?)
+        };
+        let credentials = if self.remember.unwrap_or(saved.is_some()) && !typed.is_empty() {
+            secret.clone().map(CredentialChange::Remember)
+        } else if self.remember == Some(false) && saved.is_some() {
+            Some(CredentialChange::Forget)
+        } else {
+            None
+        };
+        Ok(ConnectionRequest {
+            target,
+            secret,
+            credentials,
+        })
     }
 
     fn secret_field(
@@ -463,6 +524,9 @@ impl RemoteRepositoryForm {
 impl Render for RemoteRepositoryForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let password = self.authentication == SshAuthentication::Password;
+        let has_saved = self
+            .options(cx)
+            .is_ok_and(|options| self.saved_for(&options).is_some());
         v_flex()
             .id("ssh-form")
             .test_support()
@@ -531,6 +595,7 @@ impl Render for RemoteRepositoryForm {
                                 } else {
                                     SshAuthentication::Key
                                 };
+                                this.remember = None;
                                 this.secret.update(cx, |input, cx| {
                                     input.set_value("", window, cx);
                                     input.set_masked(true, window, cx);
@@ -559,11 +624,22 @@ impl Render for RemoteRepositoryForm {
                 &self.secret,
             ))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr("ssh_secret_ephemeral")),
+                Checkbox::new("ssh-remember-credential")
+                    .label(tr("ssh_remember_credential"))
+                    .checked(self.remember.unwrap_or(has_saved))
+                    .on_click(cx.listener(|form, checked: &bool, _, cx| {
+                        form.remember = Some(*checked);
+                        cx.notify();
+                    })),
             )
+            .when(has_saved, |view| {
+                view.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr("ssh_saved_credential")),
+                )
+            })
             .child(
                 Button::new("ssh-advanced")
                     .label(tr("ssh_advanced"))

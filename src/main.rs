@@ -2,10 +2,13 @@
 mod about;
 mod app;
 mod change_tree;
+mod diff_overview;
+mod diff_search;
 mod file_icons;
 mod image_diff;
 mod remote_repository;
 mod repository_details;
+mod shortcuts;
 mod ssh_host;
 mod strings;
 mod text_compare;
@@ -56,8 +59,6 @@ fn main() -> anyhow::Result<()> {
             text_compare::init(cx);
             cx.bind_keys([
                 KeyBinding::new("secondary-o", OpenRepository, None),
-                KeyBinding::new("secondary-r", Refresh, None),
-                KeyBinding::new("f5", Refresh, None),
                 KeyBinding::new("secondary-q", Quit, None),
             ]);
             cx.on_window_closed(|cx, _| {
@@ -131,6 +132,7 @@ fn update_menus(cx: &mut App) {
             name: tr("app_name").into(),
             items: vec![
                 MenuItem::action(tr("about"), About),
+                MenuItem::action(tr("keyboard_shortcuts"), shortcuts::ShowShortcuts),
                 MenuItem::separator(),
                 MenuItem::action(tr("quit"), Quit),
             ],
@@ -151,6 +153,7 @@ fn update_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action(tr("copy"), component::input::Copy),
                 MenuItem::action(tr("select_all"), component::input::SelectAll),
+                MenuItem::action(tr("find_in_diff"), diff_search::FindInDiff),
             ],
         },
     ]);

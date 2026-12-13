@@ -88,8 +88,9 @@ struct Request {
 }
 
 /// Deliberately has no Serialize or revealing Debug implementation.
+#[derive(Clone)]
 pub struct SshSecret {
-    value: Zeroizing<String>,
+    value: Arc<Zeroizing<String>>,
     helper: PathBuf,
 }
 
@@ -97,7 +98,14 @@ impl SshSecret {
     pub fn new(value: String, helper: PathBuf) -> Result<Self> {
         let value = Zeroizing::new(value);
         Self::validate(&value)?;
-        Ok(Self { value, helper })
+        Ok(Self {
+            value: Arc::new(value),
+            helper,
+        })
+    }
+
+    pub(crate) fn value(&self) -> &str {
+        &self.value
     }
 
     pub fn validate(value: &str) -> Result<()> {
